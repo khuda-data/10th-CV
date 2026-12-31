@@ -26,4 +26,4 @@ fi
 
 "$python" prepare_models.py
 export HF_HUB_OFFLINE=1
-exec "$python" -B -X utf8 src/v3_server.py
+exec "$python" -B -X utf8 -m src.v3_server

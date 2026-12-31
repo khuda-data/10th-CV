@@ -1,0 +1,66 @@
+"""Canonical yaw sign conversion, anatomical sign check, and UI sprite adapter."""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+YAW_SIGN_CONVENTION = "negative_left_face_exposed"
+
+# MediaPipe 468 indices for runtime anatomical sign verification (unmirrored frame).
+NOSE_TIP_IDX = 1
+RIGHT_EYE_CORNERS = (33, 133)   # user's right eye (viewer left in unmirrored frame)
+LEFT_EYE_CORNERS = (263, 362)   # user's left eye (viewer right in unmirrored frame)
+
+
+def rotation_matrix_to_canonical_ypr(rot: np.ndarray) -> tuple[float, float, float]:
+    """Convert MediaPipe 3x3 (or 4x4 top-left) rotation matrix to canonical (yaw, pitch, roll) degrees.
+
+    Convention (negative_left_face_exposed):
+      - yaw_deg < 0  => user's LEFT cheek exposed ("왼얼")
+      - yaw_deg > 0  => user's RIGHT cheek exposed ("오얼")
+    """
+    r = np.asarray(rot, dtype=np.float64)[:3, :3]
+    if r.shape != (3, 3):
+        raise ValueError(f"Expected 3x3 or 4x4 rotation matrix, got shape {np.asarray(rot).shape}")
+    sy = math.sqrt(float(r[0, 0] ** 2 + r[1, 0] ** 2))
+    if sy > 1e-6:
+        pitch = math.atan2(float(-r[2, 1]), float(r[2, 2]))
+        yaw = math.atan2(float(r[2, 0]), sy)
+        roll = math.atan2(float(-r[1, 0]), float(r[0, 0]))
+    else:
+        pitch = math.atan2(float(r[1, 2]), float(r[1, 1]))
+        yaw = math.atan2(float(r[2, 0]), sy)
+        roll = 0.0
+    return (-math.degrees(yaw), math.degrees(pitch), math.degrees(roll))
+
+
+def legacy_to_canonical_yaw(yaw_legacy: float) -> float:
+    """Convert legacy SelfiePreference yaw (positive=left) to canonical yaw (negative=left)."""
+    return -float(yaw_legacy)
+
+
+def check_yaw_sign_anatomical(yaw_deg: float, landmarks_px: np.ndarray) -> bool:
+    """Verify canonical yaw sign matches nose displacement vs eye midpoint on an unmirrored frame.
+
+    When user exposes their LEFT cheek (yaw_deg < 0), their nose shifts toward image left
+    (nose_x < eye_mid_x). Returns True when |yaw_deg| < 10 deg or dx is near zero.
+    """
+    if abs(float(yaw_deg)) < 10.0:
+        return True
+    pts = np.asarray(landmarks_px, dtype=np.float64)[:, :2]
+    eye_r_x = float(pts[list(RIGHT_EYE_CORNERS), 0].mean())
+    eye_l_x = float(pts[list(LEFT_EYE_CORNERS), 0].mean())
+    eye_mid_x = 0.5 * (eye_r_x + eye_l_x)
+    dx = float(pts[NOSE_TIP_IDX, 0]) - eye_mid_x
+    if abs(dx) < 1e-3:
+        return True
+    return bool((yaw_deg < 0.0) == (dx < 0.0))
+
+
+def yaw_to_sprite_index(yaw_deg: float, sign_mult: int = -1) -> int:
+    """Map continuous canonical yaw_deg to web_v3/angles.webp index [0..16] (-40..+40, step 5)."""
+    if sign_mult not in (-1, 1):
+        raise ValueError(f"sign_mult must be -1 or 1, got {sign_mult}")
+    raw = round((float(sign_mult) * float(yaw_deg) + 40.0) / 5.0)
+    return int(max(0, min(16, raw)))

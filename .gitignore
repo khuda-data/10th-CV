@@ -61,10 +61,15 @@
 !/weights/A.npz
 !/weights/AQ.npz
 !/weights/C.npz
+!/weights/v4/
+/weights/v4/*
+!/weights/v4/manifest.json
+!/weights/v4/weights.npz
 
 !/tests/
 /tests/*
 !/tests/test_recommendation.py
+!/tests/test_v4_contracts.py
 
 # Global safety denies (even inside allowlisted directories)
 datasets/

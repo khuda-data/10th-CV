@@ -2,7 +2,10 @@
 import http.server as http, json,secrets,sys,threading,traceback,time,webbrowser,os
 from pathlib import Path
 from base64 import b64encode
-from v3_engine import Engine,Session,create_models,encode_preview,ROOT,cv2,np
+try:
+    from src.v3_engine import Engine,Session,create_models,encode_preview,ROOT,cv2,np
+except ImportError:
+    from v3_engine import Engine,Session,create_models,encode_preview,ROOT,cv2,np
 from http.cookies import SimpleCookie
 assets=ROOT/'web_v3'
 angle_sheet = b'data:image/webp;base64,' + b64encode((assets/'angles.webp').read_bytes())

@@ -3,7 +3,10 @@ from pathlib import Path
 from dataclasses import dataclass
 import math
 import time
-from recommendation import ORDER
+try:
+    from src.recommendation import ORDER
+except ImportError:
+    from recommendation import ORDER
 from zipfile import ZipFile
 import cv2
 import mediapipe as mp

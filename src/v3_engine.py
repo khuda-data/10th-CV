@@ -1,6 +1,10 @@
 """SelfiePreference v3: shared DINOv2 side pass, selective aligned CLIP pass."""
-from capture import PairedBurst,chosen,create_models
-from recommendation import ANGLES,ORDER,cheek,allowed,side_result,recommend
+try:
+    from src.capture import PairedBurst,chosen,create_models
+    from src.recommendation import ANGLES,ORDER,cheek,allowed,side_result,recommend
+except ImportError:
+    from capture import PairedBurst,chosen,create_models
+    from recommendation import ANGLES,ORDER,cheek,allowed,side_result,recommend
 from pathlib import Path
 import csv,cv2,numpy as np,base64,threading,queue,traceback,time
 from datetime import datetime

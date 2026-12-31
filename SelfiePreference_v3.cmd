@@ -45,7 +45,7 @@ echo 모델 파일을 확인합니다.
 :launch
 set "HF_HUB_OFFLINE=1"
 echo SelfiePreference v3 - Starting local service...
-"%APP_PY%" -B -X utf8 src\v3_server.py %*
+"%APP_PY%" -B -X utf8 -m src.v3_server %*
 if errorlevel 1 goto failed
 exit /b 0
 
