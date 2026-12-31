@@ -50,6 +50,18 @@ class GeometryTests(unittest.TestCase):
         moved = p @ np.array([[c, s], [-s, c]]) * 1.7 + 30
         np.testing.assert_allclose(a, list(g.extract_geom_features(moved, -25).values()), atol=1e-9)
 
+    def test_far_cheek_keeps_shrinking_past_the_nose(self):
+        far = []
+        for x in (90, 100, 110, 120):  # far edge of a left-turned face moves toward and past the nose tip (x = 105)
+            p = face(1)
+            p[g.NOSE_TIP], p[g.SIDE_OVAL[0]] = (105, 120), (x, 100)
+            far.append(g.extract_geom_features(p, -40)["cheek_width_far"])
+        self.assertEqual(far, sorted(far, reverse=True))
+
+    def test_missing_yaw_is_an_error(self):
+        with self.assertRaises(ValueError):
+            g.extract_geom_features(face(1), float("nan"))
+
     def test_no_step_at_zero_yaw(self):
         p = face(2)
         a, b = (np.array(list(g.extract_geom_features(p, y).values())) for y in (-.01, .01))

@@ -17,13 +17,16 @@ REGION_IDS = ("eyes_brows", "nose", "jaw_lower")
 REGION_POLYGONS = {
     "eyes_brows": ((70, 63, 105, 66, 107, 46, 53, 52, 65, 55, 33, 133, 145, 153, 144),
                    (300, 293, 334, 296, 336, 276, 283, 282, 295, 285, 263, 362, 374, 380, 373)),
-    "nose": ((168, 6, 193, 417, 129, 358, 49, 279, 98, 327, 2),),
+    "nose": ((168, 6, 1, 4, 193, 417, 129, 358, 49, 279, 98, 327, 2),),
     "jaw_lower": ((2, 132, 58, 172, 136, 150, 149, 176, 148, 152, 377, 400, 378, 379, 365, 397, 288, 361),),
 }
 
 
 def extract_geom_features(landmarks_px, yaw_deg, frame_is_mirrored=False):
-    """Return 10 yaw-relevant ratios. A photo and its exact mirror image give the same values."""
+    """Return 10 yaw-relevant ratios. A photo and its exact mirror image give the same values.
+
+    yaw_deg is the person's own yaw. If yaw was measured on a mirrored frame, pass frame_is_mirrored=False.
+    """
     p = np.asarray(landmarks_px, dtype=np.float64)[:, :2].copy()
     if frame_is_mirrored:  # MediaPipe names sides by the image, so only the person's yaw must follow the image
         yaw_deg = -yaw_deg
@@ -33,7 +36,7 @@ def extract_geom_features(landmarks_px, yaw_deg, frame_is_mirrored=False):
 
     axis = p[CHIN] - p[FOREHEAD]
     height = np.linalg.norm(axis)
-    if not np.isfinite(p).all() or height < 1e-6:
+    if not np.isfinite(p).all() or not np.isfinite(yaw_deg) or height < 1e-6:
         raise ValueError("invalid face landmarks")
     down = axis / height                     # removes roll
     out = np.array([down[1], -down[0]])      # points to the person's left side
@@ -44,18 +47,19 @@ def extract_geom_features(landmarks_px, yaw_deg, frame_is_mirrored=False):
         right, left = values
         return near_left * left + (1 - near_left) * right, near_left * right + (1 - near_left) * left
 
-    def width(pair):
-        return [abs((q - p[NOSE_TIP]) @ out) / height for q in side(pair)]
+    def outward(pair, origin):  # signed: the far side goes below 0 when the nose passes it (|yaw| over about 25)
+        right, left = side(pair)
+        return -(right - p[origin]) @ out, (left - p[origin]) @ out
 
     eye_open = [np.linalg.norm(t - b) / max(np.linalg.norm(o - i), 1e-6) for t, b, o, i in
                 zip(*map(side, (EYE_TOP, EYE_BOT, EYE_OUT, EYE_IN)))]
     brow_gap = [(t - b) @ down / height for t, b in zip(side(EYE_TOP), side(BROW))]
     mouth_mid = sum(side(MOUTH_CORNER)) / 2
     mouth_drop = [(q - p[NOSE_BASE]) @ down / height for q in side(MOUTH_CORNER)]
-    jaw = [np.degrees(np.arctan2(abs((q - p[CHIN]) @ out), (p[CHIN] - q) @ down)) / 90 for q in side(JAW)]
+    jaw = [np.degrees(np.arctan2(x, (p[CHIN] - q) @ down)) / 90 for x, q in zip(outward(JAW, CHIN), side(JAW))]
     eye_mid = sum(side(EYE_IN)) / 2
     eye_near, eye_far = near_far(eye_open)
-    cheek_near, cheek_far = near_far(width(SIDE_OVAL))
+    cheek_near, cheek_far = near_far([x / height for x in outward(SIDE_OVAL, NOSE_TIP)])
     return {k: float(v) for k, v in {
         "eye_open_near": eye_near,
         "eye_open_far": eye_far,
