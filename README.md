@@ -1,3 +1,21 @@
+# KHUDA 10기 CV 팀 작업공간 (`SelfiePreference` → v4)
+
+> **목표 (마감: 2027-01-06)**: macOS · Windows 데스크톱 로컬 웹캠 앱을 기반으로 **① 왼얼사/오얼사 판정 · ② 최적 각도 추천 · ③ 인과적으로 검증 가능한 부위 설명(XAI)**을 단일 `DINOv2-base` 아키텍처로 통합하고, K-Face 160명 투표 · London 15인 투표 · K-Face 201명 조명 강건성 3축으로 검증합니다.
+
+## 팀 협업 문서
+
+| 문서 | 내용 |
+|---|---|
+| [docs/RFC_v4.md](docs/RFC_v4.md) | 7개 독립 검토(EGM)를 거쳐 확정한 v4 아키텍처 RFC |
+| [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md) | `E1`–`E8` 실험 분담표, Go/No-Go 기준, 마감·핸드오프 일정 |
+| [docs/CONTRACTS.md](docs/CONTRACTS.md) | 공통 계약 (`yaw` 부호, 3부위 마스크·`phi_geom`, 번들/API 스키마) |
+| [experiments/README.md](experiments/README.md) | 실험 폴더 구조 및 커밋 규칙 |
+
+- **브랜치 규칙**: `main`은 통합본만 유지하고, 각자 `exp/e1-e2-ml`(본인) · `exp/e3-e6-stats`(팀원 1) · `feat/capture-ui`(팀원 2) 브랜치에서 작업 후 PR 병합합니다.
+- **공개 저장소 보안 규칙**: 이 저장소는 **Public**입니다. 데이터셋 원본(`SCUT`/`London`/`BIWI`/`K-Face`), 암호화 팩(`*.enc`), 모델 체크포인트, 얼굴 이미지/캡처(`SelfieV3_*/`), 피드백 로그(`feedback*.jsonl`), 비밀번호·API 키는 절대 커밋하지 마세요(`.gitignore`로 차단됨).
+
+---
+
 # SelfiePreference v3
 
 노트북 웹캠으로 촬영한 사진에서 왼얼사·오얼사와 촬영 각도를 추천하는 로컬 웹 앱입니다. 한 사람이 한 탭에서 사용합니다. 추천은 이번 촬영에서 얻은 후보에 대한 상대 비교이며 절대적인 외모 평가나 선호도 보장을 뜻하지 않습니다.
