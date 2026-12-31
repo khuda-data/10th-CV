@@ -65,6 +65,7 @@
 !/tests/
 /tests/*
 !/tests/test_recommendation.py
+!/tests/test_geometry.py
 
 # Global safety denies (even inside allowlisted directories)
 datasets/
