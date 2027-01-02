@@ -24,7 +24,7 @@ footer{margin:26px 0;font-size:13px}
 .sectiontitle{margin:24px 0 16px}h2{font-size:clamp(23px,2.4vw,33px);line-height:1.4;letter-spacing:-.056em}
 .camera{display:grid;grid-template-columns:1.5fr 1fr;background:var(--paper);border-radius:24px;overflow:hidden;border:1px solid var(--line)}
 .screen{position:relative;background:#102928;display:grid;align-items:center;min-width:0}
-video{display:block;width:100%;max-height:66vh;transform:scaleX(-1)}.oval{position:absolute;left:30%;top:14%;width:40%;height:70%;border:2px dashed #ffffffa6;border-radius:50%;pointer-events:none}
+video{display:block;width:100%;max-height:66vh;transform:scaleX(-1)}.oval{position:absolute;left:33%;top:20%;width:34%;height:56%;border:2.5px dashed #ffffffb3;border-radius:50%;pointer-events:none;transition:border-color .15s ease,box-shadow .15s ease}.oval.is-ok{border-color:#36c98e;box-shadow:0 0 0 2px rgba(54,201,142,0.22)}.oval.is-warn{border-color:#f66140;box-shadow:0 0 0 2px rgba(246,97,64,0.22)}
 #actual{position:absolute;bottom:14px;left:50%;transform:translateX(-50%);background:#092724d9;color:white;padding:5px 15px;border-radius:20px;white-space:nowrap;font-variant-numeric:tabular-nums}
 .guide{padding:clamp(20px,3vw,44px);align-self:center}.guide h2{margin:6px 0}.guide .primary{width:100%;margin-top:12px}
 #hint{min-height:58px;color:var(--green);font-weight:bold}#ticks{display:flex;gap:4px;height:32px;align-items:center}

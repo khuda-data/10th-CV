@@ -76,6 +76,9 @@ function clear() {
   txt('pitchPill', '상하 각도 측정 대기');
   $('pitchDot').className = 'pitch-dot';
   $('pitchDot').style.top = '46%';
+  $('distPill').className = 'pill pill-neutral';
+  txt('distPill', '거리 측정 대기');
+  $('oval').className = 'oval';
   for (const cell of $('ticks').children) cell.className = '';
   show('home');
 }
@@ -218,6 +221,28 @@ function updatePitchUI(pitch, pitchOk, range) {
   }
 }
 
+function updateDistUI(distState, faceRatio) {
+  const pill = $('distPill');
+  const oval = $('oval');
+  if (distState === 'ok') {
+    pill.className = 'pill pill-ok';
+    txt('distPill', '거리 적정 · 타원 크기 맞춤');
+    oval.className = 'oval is-ok';
+  } else if (distState === 'too_far') {
+    pill.className = 'pill pill-warn';
+    txt('distPill', '너무 멀어요 · 조금 더 가까이');
+    oval.className = 'oval is-warn';
+  } else if (distState === 'too_close') {
+    pill.className = 'pill pill-warn';
+    txt('distPill', '너무 가까워요 · 조금 뒤로');
+    oval.className = 'oval is-warn';
+  } else {
+    pill.className = 'pill pill-neutral';
+    txt('distPill', '거리 측정 대기');
+    oval.className = 'oval';
+  }
+}
+
 async function loop(id) {
   try {
     while (id === key && stage === 'capture') {
@@ -235,7 +260,7 @@ async function loop(id) {
       const s = await api(active ? 'frame' : 'preview', image, id);
       if (key !== id || stage !== 'capture') return;
 
-      $('go').disabled = (s.yaw === null || !s.pitch_ok || !s.roll_ok);
+      $('go').disabled = (s.yaw === null || !s.pitch_ok || !s.roll_ok || !s.dist_ok);
       $('finishBtn').disabled = !s.can_finish;
       txt('actual', s.yaw === null ? '얼굴 찾는 중' : fmtYaw(s.yaw));
       txt('hint', s.yaw_sign_ok === false ? '카메라 좌우 반전 설정을 확인해 주세요.' : s.hint);
@@ -243,6 +268,7 @@ async function loop(id) {
       txt('motion', active ? (s.complete ? '분석 준비 완료!' : '천천히 좌우로 회전하세요') : '정면을 바라보세요');
       updateLightPill(s.lighting_imbalance, s.lighting_warning);
       updatePitchUI(s.pitch, s.pitch_ok, s.pitch_range);
+      updateDistUI(s.dist_state, s.face_ratio);
 
       [...$('ticks').children].forEach((el, i) => {
         const b = buckets[i];

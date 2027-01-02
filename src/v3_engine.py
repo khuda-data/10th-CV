@@ -220,6 +220,10 @@ class Session:
                     "roll_ok": True,
                     "pitch_range": [-6.0, 10.0],
                     "pitch_target": 2.0,
+                    "face_ratio": None,
+                    "dist_ok": True,
+                    "dist_state": "ok",
+                    "face_ratio_range": [0.28, 0.50],
                     "hint": "분석이 진행 중이에요.",
                     "done": sorted(self.collector.frames.keys()),
                     "full_done": sorted(

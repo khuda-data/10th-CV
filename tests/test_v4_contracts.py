@@ -900,6 +900,9 @@ class XaiAndFeedbackTests(unittest.TestCase):
 
     def test_pitch_roll_gate_and_quality_key(self):
         from src.capture import (
+            FACE_RATIO_MAX,
+            FACE_RATIO_MIN,
+            FACE_RATIO_TARGET,
             PITCH_MAX_DEG,
             PITCH_MIN_DEG,
             PITCH_TARGET_DEG,
@@ -909,6 +912,9 @@ class XaiAndFeedbackTests(unittest.TestCase):
         self.assertEqual(PITCH_MIN_DEG, -6.0)
         self.assertEqual(PITCH_MAX_DEG, 10.0)
         self.assertEqual(ROLL_MAX_DEG, 8.0)
+        self.assertEqual(FACE_RATIO_MIN, 0.28)
+        self.assertEqual(FACE_RATIO_MAX, 0.50)
+        self.assertTrue(FACE_RATIO_MIN < FACE_RATIO_TARGET < FACE_RATIO_MAX)
         k_center = _frame_quality_key(20.0, 20, 100.0, pitch_deg=PITCH_TARGET_DEG)
         k_down = _frame_quality_key(20.0, 20, 100.0, pitch_deg=-5.5)
         self.assertLess(k_center, k_down)

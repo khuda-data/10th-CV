@@ -27,6 +27,9 @@ PITCH_TARGET_DEG = 2.0
 PITCH_MIN_DEG = -6.0
 PITCH_MAX_DEG = 10.0
 ROLL_MAX_DEG = 8.0
+FACE_RATIO_MIN = 0.28
+FACE_RATIO_MAX = 0.50
+FACE_RATIO_TARGET = 0.38
 MAX_SAMPLES_PER_BUCKET = 3
 MIN_SAMPLES_COMPLETE = 2
 MIN_SAMPLE_FRAME_GAP = 2
@@ -94,7 +97,7 @@ def inspect_frame(mesh, rgb: np.ndarray, *, lighting_threshold: float = 0.20) ->
     small = cv2.resize(rgb, None, fx=scale, fy=scale) if scale < 1.0 else rgb
     res = mesh.detect(_mp_image(small))
     if not res.face_landmarks or not res.facial_transformation_matrixes:
-        return {"ok": False, "yaw": None, "pitch": None, "roll": None, "pitch_ok": False, "roll_ok": False, "hint": "얼굴을 화면 중앙에 맞춰 주세요", "yaw_sign_ok": True}
+        return {"ok": False, "yaw": None, "pitch": None, "roll": None, "pitch_ok": False, "roll_ok": False, "face_ratio": None, "dist_ok": False, "dist_state": "none", "hint": "얼굴을 화면 중앙에 맞춰 주세요", "yaw_sign_ok": True}
 
     rot = np.asarray(res.facial_transformation_matrixes[0], dtype=np.float64)
     yaw, pitch, roll = rotation_matrix_to_canonical_ypr(rot)
@@ -106,6 +109,15 @@ def inspect_frame(mesh, rgb: np.ndarray, *, lighting_threshold: float = 0.20) ->
     dist = lambda a, b: float(np.linalg.norm(pts[a] - pts[b]))
     lo = pts.min(axis=0).astype(int)
     hi = pts.max(axis=0).astype(int)
+    face_ratio = float(hi[1] - lo[1]) / float(max(1, h))
+    if int(hi[0] - lo[0]) < 40 or int(hi[1] - lo[1]) < 80 or face_ratio < FACE_RATIO_MIN:
+        dist_state = "too_far"
+    elif face_ratio > FACE_RATIO_MAX:
+        dist_state = "too_close"
+    else:
+        dist_state = "ok"
+    dist_ok = bool(dist_state == "ok")
+    face_ratio_r = round(face_ratio, 3)
 
     delta_l = None
     light_warn = False
@@ -115,32 +127,34 @@ def inspect_frame(mesh, rgb: np.ndarray, *, lighting_threshold: float = 0.20) ->
         light_warn = bool(l_info["lighting_warning"])
 
     if not yaw_sign_ok:
-        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": pitch_ok, "roll_ok": roll_ok, "hint": "카메라 반전 설정을 확인해 주세요", "yaw_sign_ok": False, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
+        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": pitch_ok, "roll_ok": roll_ok, "face_ratio": face_ratio_r, "dist_ok": dist_ok, "dist_state": dist_state, "hint": "카메라 반전 설정을 확인해 주세요", "yaw_sign_ok": False, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
     if int(lo.min()) < 1 or int(hi[0]) >= w or int(hi[1]) >= h:
-        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": pitch_ok, "roll_ok": roll_ok, "hint": "얼굴 전체가 화면에 보이게 해 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
-    if int(hi[0] - lo[0]) < 40 or int(hi[1] - lo[1]) < max(80, int(h * 0.24)):
-        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": pitch_ok, "roll_ok": roll_ok, "hint": "카메라에 조금 더 가까이 와 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
+        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": pitch_ok, "roll_ok": roll_ok, "face_ratio": face_ratio_r, "dist_ok": dist_ok, "dist_state": dist_state, "hint": "얼굴 전체가 화면에 보이게 해 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
+    if dist_state == "too_far":
+        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": pitch_ok, "roll_ok": roll_ok, "face_ratio": face_ratio_r, "dist_ok": False, "dist_state": "too_far", "hint": "너무 멀어요 · 타원 안에 얼굴이 차도록 가까이 와 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
+    if dist_state == "too_close":
+        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": pitch_ok, "roll_ok": roll_ok, "face_ratio": face_ratio_r, "dist_ok": False, "dist_state": "too_close", "hint": "너무 가까워요 · 타원 안에 들어오게 조금 뒤로 물러나 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
     if pitch > PITCH_MAX_DEG:
-        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": False, "roll_ok": roll_ok, "hint": "고개가 들렸어요 · 턱을 살짝 당겨 내려 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
+        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": False, "roll_ok": roll_ok, "face_ratio": face_ratio_r, "dist_ok": dist_ok, "dist_state": dist_state, "hint": "고개가 들렸어요 · 턱을 살짝 당겨 내려 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
     if pitch < PITCH_MIN_DEG:
-        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": False, "roll_ok": roll_ok, "hint": "고개가 숙여졌어요 · 턱을 살짝 들어 올려 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
+        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": False, "roll_ok": roll_ok, "face_ratio": face_ratio_r, "dist_ok": dist_ok, "dist_state": dist_state, "hint": "고개가 숙여졌어요 · 턱을 살짝 들어 올려 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
     if abs(roll) > ROLL_MAX_DEG:
-        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": pitch_ok, "roll_ok": False, "hint": "고개가 기울어졌어요 · 수평으로 맞춰 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
+        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": pitch_ok, "roll_ok": False, "face_ratio": face_ratio_r, "dist_ok": dist_ok, "dist_state": dist_state, "hint": "고개가 기울어졌어요 · 수평으로 맞춰 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
     ear_min = min(
         dist(159, 145) / max(1.0, dist(33, 133)),
         dist(386, 374) / max(1.0, dist(362, 263)),
     )
     if ear_min < 0.115:
-        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": pitch_ok, "roll_ok": roll_ok, "hint": "눈을 자연스럽게 떠 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
+        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": pitch_ok, "roll_ok": roll_ok, "face_ratio": face_ratio_r, "dist_ok": dist_ok, "dist_state": dist_state, "hint": "눈을 자연스럽게 떠 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
 
     gray = cv2.cvtColor(rgb[lo[1] : hi[1], lo[0] : hi[0]], cv2.COLOR_RGB2GRAY)
     tile = cv2.resize(gray, (128, 128), interpolation=cv2.INTER_AREA)
     center = tile[32:96, 22:106]
     if float(center.mean()) < 42.0 or float(center.mean()) > 231.0:
-        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": pitch_ok, "roll_ok": roll_ok, "hint": "얼굴에 비치는 빛의 밝기를 조절해 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
+        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": pitch_ok, "roll_ok": roll_ok, "face_ratio": face_ratio_r, "dist_ok": dist_ok, "dist_state": dist_state, "hint": "얼굴에 비치는 빛의 밝기를 조절해 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
     sharp = float(cv2.Laplacian(tile, cv2.CV_32F).var())
     if sharp < 12.0:
-        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": pitch_ok, "roll_ok": roll_ok, "hint": "잠시 천천히 움직여 초점을 맞춰 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
+        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": pitch_ok, "roll_ok": roll_ok, "face_ratio": face_ratio_r, "dist_ok": dist_ok, "dist_state": dist_state, "hint": "잠시 천천히 움직여 초점을 맞춰 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
 
     return {
         "ok": True,
@@ -149,6 +163,9 @@ def inspect_frame(mesh, rgb: np.ndarray, *, lighting_threshold: float = 0.20) ->
         "roll": roll,
         "pitch_ok": pitch_ok,
         "roll_ok": roll_ok,
+        "face_ratio": face_ratio_r,
+        "dist_ok": dist_ok,
+        "dist_state": dist_state,
         "sharp": sharp,
         "pts": pts,
         "delta_l_cheek": delta_l,
@@ -309,6 +326,10 @@ class FreeSweepCollector:
             "roll_ok": bool(info.get("roll_ok", False)),
             "pitch_range": [PITCH_MIN_DEG, PITCH_MAX_DEG],
             "pitch_target": PITCH_TARGET_DEG,
+            "face_ratio": info.get("face_ratio"),
+            "dist_ok": bool(info.get("dist_ok", False)),
+            "dist_state": str(info.get("dist_state", "none")),
+            "face_ratio_range": [FACE_RATIO_MIN, FACE_RATIO_MAX],
             "hint": info["hint"],
             "done": sorted(self.frames.keys()),
             "full_done": full_done,
