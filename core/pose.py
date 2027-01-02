@@ -62,5 +62,6 @@ def yaw_to_sprite_index(yaw_deg: float, sign_mult: int = -1) -> int:
     """Map continuous canonical yaw_deg to web_v3/angles.webp index [0..16] (-40..+40, step 5)."""
     if sign_mult not in (-1, 1):
         raise ValueError(f"sign_mult must be -1 or 1, got {sign_mult}")
-    raw = round((float(sign_mult) * float(yaw_deg) + 40.0) / 5.0)
+    # Half-up rounding matching JS Math.round().
+    raw = int(math.floor((float(sign_mult) * float(yaw_deg) + 40.0) / 5.0 + 0.5))
     return int(max(0, min(16, raw)))

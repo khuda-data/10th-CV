@@ -1,4 +1,4 @@
-"""Exact 3-region Shapley, Nadaraya-Watson smoothing, and 8-row priority abstention FSM."""
+"""Exact 3-region Shapley, 4-slot LOO fallback, NW smoothing, and 8-row priority abstention FSM."""
 from __future__ import annotations
 
 import itertools
@@ -8,9 +8,11 @@ from typing import Any, Callable
 import numpy as np
 
 try:
-    from core.masks import REGION_IDS
+    from core.masks import CANVAS_ID, REGION_IDS
 except ImportError:  # pragma: no cover
-    from masks import REGION_IDS
+    from masks import CANVAS_ID, REGION_IDS
+
+SLOTS_4: tuple[str, ...] = REGION_IDS + (CANVAS_ID,)
 
 
 def exact_shapley_3region(eval_kept_fn: Callable[[tuple[str, ...]], float]) -> dict[str, Any]:
@@ -48,6 +50,16 @@ def exact_shapley_3region(eval_kept_fn: Callable[[tuple[str, ...]], float]) -> d
     }
 
 
+def loo_4slot(eval_kept_fn: Callable[[tuple[str, ...]], float]) -> dict[str, Any]:
+    """Leave-one-out attribution over the 4 canonical slots (eyes_brows, nose, jaw_lower, skin_global)."""
+    v_full = float(eval_kept_fn(SLOTS_4))
+    phi = {
+        slot: float(v_full - float(eval_kept_fn(tuple(s for s in SLOTS_4 if s != slot))))
+        for slot in SLOTS_4
+    }
+    return {"phi": phi, "v_empty": None, "v_full": v_full, "canvas_residual": 0.0}
+
+
 def smooth_yaw_curve(
     bucket_scores: dict[float, float],
     *,
@@ -65,7 +77,11 @@ def smooth_yaw_curve(
     if high < low:
         low, high = float(obs_x.min()), float(obs_x.max())
 
-    grid = np.arange(low, high + grid_step * 0.5, grid_step, dtype=np.float64)
+    grid = np.arange(low, high + 1e-9, grid_step, dtype=np.float64)
+    grid = grid[grid <= high + 1e-9]
+    if len(grid) == 0:
+        grid = np.array([low], dtype=np.float64)
+
     sigma = max(1e-3, float(sigma_deg))
     diff = grid[:, None] - obs_x[None, :]
     w = np.exp(-0.5 * (diff / sigma) ** 2)
@@ -106,16 +122,27 @@ def _detect_symmetric_bimodal(
     grid: np.ndarray,
     smooth: np.ndarray,
     *,
+    opt_score: float,
     side_threshold: float,
     min_prominence: float,
     min_sep_deg: float = 15.0,
+    max_pair_pose_err_deg: float = 4.0,
 ) -> float | None:
-    """Detect opposite-sign symmetric peak pair returning |theta_p| if found."""
+    """Detect opposite-sign symmetric peak pair near opt_score with real valley prominence."""
+    n = len(smooth)
+    if n < 3:
+        return None
     peaks: list[int] = []
-    for i in range(1, len(smooth) - 1):
-        if smooth[i] >= smooth[i - 1] and smooth[i] >= smooth[i + 1]:
-            if smooth[i] - float(smooth.min()) >= min_prominence:
-                peaks.append(i)
+    if smooth[0] > smooth[1]:
+        peaks.append(0)
+    for i in range(1, n - 1):
+        if smooth[i] >= smooth[i - 1] and smooth[i] >= smooth[i + 1] and (
+            smooth[i] > smooth[i - 1] or smooth[i] > smooth[i + 1]
+        ):
+            peaks.append(i)
+    if smooth[-1] > smooth[-2]:
+        peaks.append(n - 1)
+
     neg_peaks = [i for i in peaks if grid[i] < -min_sep_deg * 0.5]
     pos_peaks = [i for i in peaks if grid[i] > min_sep_deg * 0.5]
     if not neg_peaks or not pos_peaks:
@@ -124,9 +151,20 @@ def _detect_symmetric_bimodal(
     best_pos = max(pos_peaks, key=lambda i: float(smooth[i]))
     if float(grid[best_pos] - grid[best_neg]) < min_sep_deg:
         return None
-    if abs(float(smooth[best_pos] - smooth[best_neg])) < side_threshold:
-        return round(0.5 * (abs(float(grid[best_neg])) + abs(float(grid[best_pos]))), 2)
-    return None
+    # Both peaks must be near global optimum and symmetric in angle magnitude.
+    if (opt_score - float(smooth[best_neg])) > side_threshold:
+        return None
+    if (opt_score - float(smooth[best_pos])) > side_threshold:
+        return None
+    if abs(abs(float(grid[best_neg])) - abs(float(grid[best_pos]))) > max_pair_pose_err_deg:
+        return None
+    if abs(float(smooth[best_pos] - smooth[best_neg])) >= side_threshold:
+        return None
+    valley = float(smooth[best_neg : best_pos + 1].min())
+    prominence = min(float(smooth[best_neg]), float(smooth[best_pos])) - valley
+    if prominence < min_prominence:
+        return None
+    return round(0.5 * (abs(float(grid[best_neg])) + abs(float(grid[best_pos]))), 2)
 
 
 def _abstain_obj(reason: str) -> dict[str, Any]:
@@ -140,11 +178,12 @@ def _format_xai(
     margin_threshold: float,
     sigma_phi: dict[str, float],
     xai_abstain_k: float,
+    region_ids: tuple[str, ...] = REGION_IDS,
 ) -> dict[str, Any]:
     if abs(contrast_margin) < margin_threshold:
         return _abstain_obj("margin_below_noise")
     reasons = []
-    for r in REGION_IDS:
+    for r in region_ids:
         val = float(shapley_out["phi"][r])
         active = abs(val) >= float(xai_abstain_k) * float(sigma_phi.get(r, 0.0))
         reasons.append({"region_id": r, "delta": round(val, 6), "active": bool(active)})
@@ -177,6 +216,7 @@ def evaluate_decision_and_xai(
     """Execute the top-down 8-row priority decision & independent side/angle XAI state machine."""
     light_thresh = float(calibration["lighting_warn_threshold"])
     lighting_warn = lighting_imbalance is not None and abs(float(lighting_imbalance)) > light_thresh
+    region_ids = SLOTS_4 if xai_method == "pixel_occlusion_4region" else REGION_IDS
 
     def _pack(side, st1_ab, margin_norm, opt_yaw, bands, curve, side_xai, angle_xai):
         return {
@@ -221,6 +261,7 @@ def evaluate_decision_and_xai(
         yaw_range=(float(yaw_range[0]), float(yaw_range[1])),
     )
     grid, smooth = sm["grid"], sm["smooth"]
+    gmin, gmax = float(grid.min()), float(grid.max())
     opt_yaw = sm["optimal_yaw_deg"]
     opt_score = sm["optimal_score"]
     band_mask = smooth >= (opt_score - angle_band_k * sigma_angle)
@@ -235,10 +276,11 @@ def evaluate_decision_and_xai(
 
     # Helper for independent angle_xai (priorities 5, 7, 8)
     zero_idx = int(np.argmin(np.abs(grid)))
-    angle_margin = float(opt_score - smooth[zero_idx])
+    has_zero = abs(float(grid[zero_idx])) <= front_yaw
+    angle_margin = float(opt_score - smooth[zero_idx]) if has_zero else 0.0
     if angle_mask_underflow:
         angle_xai = _abstain_obj("mask_underflow")
-    elif abs(opt_yaw) <= front_yaw:
+    elif not has_zero or abs(opt_yaw) <= front_yaw:
         angle_xai = _abstain_obj("margin_below_noise")
     elif abs(angle_margin) < xai_abstain_k * sigma_angle:
         angle_xai = _abstain_obj("margin_below_noise")
@@ -251,12 +293,24 @@ def evaluate_decision_and_xai(
             margin_threshold=xai_abstain_k * sigma_angle,
             sigma_phi=sigma_phi,
             xai_abstain_k=xai_abstain_k,
+            region_ids=region_ids,
         )
 
     # Priority 4: pose_mismatch or missing mirror bucket
-    if side_pair_missing or (
-        matched_pair_pose_err_deg is not None
-        and float(matched_pair_pose_err_deg) > float(max_pair_pose_err_deg)
+    abs_opt = abs(opt_yaw)
+    pos_idx = int(np.argmin(np.abs(grid - abs_opt)))
+    neg_idx = int(np.argmin(np.abs(grid - (-abs_opt))))
+    mirror_missing = abs_opt > front_yaw and (
+        abs(float(grid[pos_idx]) - abs_opt) > max_pair_pose_err_deg
+        or abs(float(grid[neg_idx]) + abs_opt) > max_pair_pose_err_deg
+    )
+    if (
+        side_pair_missing
+        or mirror_missing
+        or (
+            matched_pair_pose_err_deg is not None
+            and float(matched_pair_pose_err_deg) > float(max_pair_pose_err_deg)
+        )
     ):
         return _pack(
             "abstained", True, None, opt_yaw, bands, sm["curve"],
@@ -264,39 +318,46 @@ def evaluate_decision_and_xai(
         )
 
     # Stage 1 Δ_side(θ) = S_sym(x(+θ)) - S_sym(x(-θ)) evaluated at |θ*|
-    abs_opt = max(front_yaw, abs(opt_yaw))
-    pos_idx = int(np.argmin(np.abs(grid - abs_opt)))
-    neg_idx = int(np.argmin(np.abs(grid - (-abs_opt))))
     delta_side = float(smooth[pos_idx] - smooth[neg_idx])
     side_margin_norm = abs(delta_side) / sigma_side
     side_thresh = side_abstain_k * sigma_side
 
+    # Priority 5 (mask_underflow) strictly precedes Priority 6 (side_symmetric) for side_xai.
+    sym_side_xai = _abstain_obj("mask_underflow") if side_mask_underflow else _abstain_obj("side_symmetric")
+
     # Priority 6: symmetric within noise or bimodal symmetric peaks (never return median 0°)
     bimodal_theta = _detect_symmetric_bimodal(
-        grid, smooth, side_threshold=side_thresh, min_prominence=0.5 * sigma_angle
+        grid,
+        smooth,
+        opt_score=opt_score,
+        side_threshold=side_thresh,
+        min_prominence=0.5 * sigma_angle,
+        max_pair_pose_err_deg=max_pair_pose_err_deg,
     )
     if bimodal_theta is not None:
         neg_bands = [b for b in bands if b[1] < 0]
         pos_bands = [b for b in bands if b[0] > 0]
         out_bands = (neg_bands[:1] + pos_bands[-1:]) if (neg_bands and pos_bands) else [
-            [round(-bimodal_theta - 5.0, 2), round(-bimodal_theta + 5.0, 2)],
-            [round(bimodal_theta - 5.0, 2), round(bimodal_theta + 5.0, 2)],
+            [round(max(gmin, -bimodal_theta - 5.0), 2), round(min(gmax, -bimodal_theta + 5.0), 2)],
+            [round(max(gmin, bimodal_theta - 5.0), 2), round(min(gmax, bimodal_theta + 5.0), 2)],
         ]
         return _pack(
             "symmetric_within_noise", False, side_margin_norm, opt_yaw, out_bands, sm["curve"],
-            _abstain_obj("side_symmetric"), angle_xai,
+            sym_side_xai, angle_xai,
         )
 
     if abs(delta_side) < side_thresh:
         return _pack(
             "symmetric_within_noise", False, side_margin_norm, opt_yaw, bands, sm["curve"],
-            _abstain_obj("side_symmetric"), angle_xai,
+            sym_side_xai, angle_xai,
         )
 
     better_side = "right" if delta_side > 0.0 else "left"
-    # Priority 5 (side) and 8 (side margin)
+    # Priority 5 (side) and 8 (side margin) — check margin BEFORE invoking side_shapley_fn()!
     if side_mask_underflow:
         side_xai = _abstain_obj("mask_underflow")
+    elif abs(delta_side) < xai_abstain_k * sigma_side:
+        side_xai = _abstain_obj("margin_below_noise")
     elif side_shapley_fn is None:
         side_xai = _abstain_obj("margin_below_noise")
     else:
@@ -306,6 +367,7 @@ def evaluate_decision_and_xai(
             margin_threshold=xai_abstain_k * sigma_side,
             sigma_phi=sigma_phi,
             xai_abstain_k=xai_abstain_k,
+            region_ids=region_ids,
         )
 
     return _pack(better_side, False, side_margin_norm, opt_yaw, bands, sm["curve"], side_xai, angle_xai)

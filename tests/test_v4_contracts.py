@@ -28,23 +28,25 @@ from core.geometry import (
     mask_geom_features,
 )
 from core.masks import (
-    EYES_BROWS_LEFT,
-    EYES_BROWS_RIGHT,
-    JAW_LOWER_IDX,
-    NOSE_IDX,
+    CANVAS_ID,
     REGION_IDS,
     compute_region_patch_masks,
     flip_region_masks,
     kept_patch_mask,
 )
-from core.model import UnifiedScorer, occlude_pixels
+from core.model import FrozenDinov2PatchBackbone, UnifiedScorer, occlude_pixels
 from core.pose import (
     check_yaw_sign_anatomical,
     legacy_to_canonical_yaw,
     rotation_matrix_to_canonical_ypr,
     yaw_to_sprite_index,
 )
-from core.xai import evaluate_decision_and_xai, exact_shapley_3region, smooth_yaw_curve
+from core.xai import (
+    evaluate_decision_and_xai,
+    exact_shapley_3region,
+    loo_4slot,
+    smooth_yaw_curve,
+)
 
 
 def _rot_y(deg: float) -> np.ndarray:
@@ -277,9 +279,15 @@ class MaskAndGeometryTests(unittest.TestCase):
         f2 = extract_geom_features(_swap_and_flip_landmarks(lm, size=224.0), yaw_deg=-10.0)
         for k in GEOM_FEATURE_NAMES:
             self.assertAlmostEqual(f2[k], GEOM_FEATURE_PARITY[k] * f1[k], places=5)
-        # frame_is_mirrored cancels flip parity
+        # Pose-oriented odd ratios flip sign between -27° and +27° (surviving S_sym!)
+        f_neg = extract_geom_features(lm, yaw_deg=-27.0)
+        f_pos = extract_geom_features(lm, yaw_deg=27.0)
+        self.assertGreater(abs(f_neg["nose_offset_norm"]), 1e-4)
+        self.assertAlmostEqual(f_neg["nose_offset_norm"], -f_pos["nose_offset_norm"], places=6)
+        # frame_is_mirrored flips the raw odd diffs relative to unmirrored frame
         f_mir = extract_geom_features(lm, yaw_deg=10.0, frame_is_mirrored=True)
-        self.assertEqual(f_mir, flip_geom_features(f1))
+        self.assertAlmostEqual(f_mir["nose_offset_norm"], -f1["nose_offset_norm"], places=6)
+        self.assertAlmostEqual(f_mir["ear_mean"], f1["ear_mean"], places=6)
         # Masking replaces only dropped region features
         masked = mask_geom_features(f1, dropped_regions=("nose",))
         self.assertEqual(masked["nose_offset_norm"], 0.0)
@@ -307,6 +315,31 @@ class ArtifactAndModelTests(unittest.TestCase):
             arrays64 = dict(arrays)
             arrays64["P"] = arrays64["P"].astype(np.float64)
             np.savez(str(wp), **arrays64)
+            with self.assertRaises(ValueError):
+                load_bundle(tmp)
+
+            # Tampered dinov2 safetensors SHA-256 rejected
+            save_bundle(tmp, manifest, arrays)
+            fake_dino = tmp / "model.safetensors"
+            fake_dino.write_bytes(b"not-the-right-sha")
+            with self.assertRaises(ValueError):
+                load_bundle(tmp, dinov2_safetensors_path=fake_dino)
+
+            # Object array rejected by allow_pickle=False
+            bad_obj = tmp / "weights.npz"
+            np.savez(str(bad_obj), P=np.array([object()], dtype=object))
+            broken_m = json.loads(mp.read_text(encoding="utf-8"))
+            import hashlib
+            broken_m["weights_sha256"] = hashlib.sha256(bad_obj.read_bytes()).hexdigest()
+            mp.write_text(json.dumps(broken_m), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_bundle(tmp)
+
+            # Reordered geom_feature_names rejected
+            save_bundle(tmp, manifest, arrays)
+            bad_m2 = json.loads(mp.read_text(encoding="utf-8"))
+            bad_m2["geom_feature_names"] = list(reversed(GEOM_FEATURE_NAMES))
+            mp.write_text(json.dumps(bad_m2), encoding="utf-8")
             with self.assertRaises(ValueError):
                 load_bundle(tmp)
 
@@ -363,9 +396,88 @@ class ArtifactAndModelTests(unittest.TestCase):
         )
         self.assertAlmostEqual(sym_orig, sym_flip, places=6)
 
+        # Verify pose-oriented odd geometric features survive S_sym (non-zero L vs R diff!)
+        w_nose = dict(arrays)
+        w_nose["head_w"] = np.zeros_like(arrays["head_w"])
+        nose_col = 4 + 1 + 3 + GEOM_FEATURE_NAMES.index("nose_offset_norm")
+        w_nose["head_w"][nose_col] = 1.0
+        sc_nose = UnifiedScorer(manifest, w_nose, mock_backbone)
+        g_pos = extract_geom_features(lm, yaw_deg=20.0)
+        g_neg = extract_geom_features(lm, yaw_deg=-20.0)
+        s_pos = sc_nose.score_sym(rand_img, masks, 20.0, g_pos)
+        s_neg = sc_nose.score_sym(rand_img, masks, -20.0, g_neg)
+        self.assertGreater(abs(s_pos - s_neg), 1e-4)
+
         # 4-slot pixel occlusion modifies target region
         occ = occlude_pixels(rand_img, lm, "skin_global", fill_mode="face_mean_rgb")
         self.assertFalse(np.array_equal(occ, rand_img))
+
+    def test_dinov2_stub_drop_mask_and_empty_guard(self):
+        import torch
+        from types import SimpleNamespace
+
+        class _StubPatchEmb(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.projection = torch.nn.Conv2d(3, 768, kernel_size=14, stride=14)
+                torch.nn.init.constant_(self.projection.weight, 0.0)
+                torch.nn.init.constant_(self.projection.bias, 1.0)
+
+            def forward(self, x):
+                return self.projection(x).flatten(2).transpose(1, 2)
+
+        class _StubEmb(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.cls_token = torch.nn.Parameter(torch.zeros(1, 1, 768))
+                self.mask_token = torch.nn.Parameter(torch.full((1, 1, 768), 9.0))
+                self.patch_embeddings = _StubPatchEmb()
+
+            def interpolate_pos_encoding(self, seq, h, w):
+                return torch.zeros_like(seq)
+
+            def forward(self, x):
+                pt = self.patch_embeddings(x)
+                cls = self.cls_token.expand(x.shape[0], -1, -1)
+                return torch.cat([cls, pt], dim=1)
+
+        class _StubModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embeddings = _StubEmb()
+                self.encoder = lambda h: SimpleNamespace(last_hidden_state=h)
+                self.layernorm = torch.nn.Identity()
+
+            def forward(self, pixel_values):
+                return SimpleNamespace(last_hidden_state=self.embeddings(pixel_values))
+
+        img = np.full((224, 224, 3), 127, dtype=np.uint8)
+        km = np.ones((16, 16), dtype=bool)
+        km[:4, :] = False  # mask top 64 patches
+
+        bb_mask = FrozenDinov2PatchBackbone.__new__(FrozenDinov2PatchBackbone)
+        bb_mask.torch = torch
+        bb_mask.device = "cpu"
+        bb_mask.token_mode = "mask"
+        bb_mask.model = _StubModel()
+        bb_mask._mean = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
+        bb_mask._std = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
+        feat_m = bb_mask(img, km)
+        self.assertEqual(feat_m.shape, (768,))
+        # 64 masked patches (=9.0) + 192 kept patches (=1.0) -> mean == 3.0
+        self.assertAlmostEqual(float(feat_m.mean()), 3.0, places=4)
+
+        bb_drop = FrozenDinov2PatchBackbone.__new__(FrozenDinov2PatchBackbone)
+        bb_drop.torch = torch
+        bb_drop.device = "cpu"
+        bb_drop.token_mode = "drop"
+        bb_drop.model = _StubModel()
+        bb_drop._mean = bb_mask._mean
+        bb_drop._std = bb_mask._std
+        feat_d = bb_drop(img, km)
+        self.assertAlmostEqual(float(feat_d.mean()), 1.0, places=4)
+        with self.assertRaises(ValueError):
+            bb_drop(img, np.zeros((16, 16), dtype=bool))
 
 
 class XaiAndFeedbackTests(unittest.TestCase):
@@ -382,10 +494,14 @@ class XaiAndFeedbackTests(unittest.TestCase):
         self.assertAlmostEqual(out["v_full"] - out["v_empty"], sum(out["phi"].values()), places=6)
         self.assertAlmostEqual(out["canvas_residual"], 0.25, places=6)
 
+        loo = loo_4slot(lambda kept: sum(weights.get(r, 0.1) for r in kept))
+        self.assertEqual(set(loo["phi"].keys()), set(REGION_IDS + (CANVAS_ID,)))
+        self.assertAlmostEqual(loo["phi"][CANVAS_ID], 0.1, places=6)
+
     def test_smoothing_clamped_no_extrapolation(self):
-        sm = smooth_yaw_curve({-20.0: 0.1, 0.0: 0.5, 20.0: 0.2}, sigma_deg=7.5, yaw_range=(-30.0, 30.0))
+        sm = smooth_yaw_curve({-20.0: 0.1, 0.0: 0.5, 19.8: 0.2}, sigma_deg=7.5, yaw_range=(-30.0, 30.0))
         self.assertEqual(float(sm["grid"].min()), -20.0)
-        self.assertEqual(float(sm["grid"].max()), 20.0)
+        self.assertLessEqual(float(sm["grid"].max()), 19.8)
 
     def test_state_machine_all_8_priorities(self):
         cal = _sample_manifest()["calibration"]
@@ -444,6 +560,30 @@ class XaiAndFeedbackTests(unittest.TestCase):
         for lo, hi in r6["recommended_bands"]:
             self.assertFalse(lo <= 0.0 <= hi)
 
+        # Priority 5 (mask_underflow) overrides Priority 6 (side_symmetric)
+        r6_uf = evaluate_decision_and_xai(
+            session_id="s", artifact_id="a", xai_method="layer0_shapley_3region",
+            calibration=cal, bucket_scores=bi_scores, side_mask_underflow=True,
+        )
+        self.assertEqual(r6_uf["xai"]["side_xai"]["abstention_reason"], "mask_underflow")
+
+        # Tall central peak with tiny side bumps must NOT trigger bimodal
+        central_bumps = {-30.0: 0.3, -20.0: 0.1, -10.0: 0.1, 0.0: 2.0, 10.0: 0.1, 20.0: 0.1, 30.0: 0.3}
+        rc = evaluate_decision_and_xai(
+            session_id="s", artifact_id="a", xai_method="layer0_shapley_3region",
+            calibration=cal, bucket_scores=central_bumps,
+        )
+        self.assertEqual(len(rc["recommended_bands"]), 1)
+        self.assertTrue(rc["recommended_bands"][0][0] <= 0.0 <= rc["recommended_bands"][0][1])
+
+        # Asymmetric bucket range triggers pose_mismatch instead of comparing +25° vs -10°
+        asym_scores = {-10.0: 0.1, 0.0: 0.2, 10.0: 0.4, 20.0: 0.7, 30.0: 1.0}
+        ra = evaluate_decision_and_xai(
+            session_id="s", artifact_id="a", xai_method="layer0_shapley_3region",
+            calibration=cal, bucket_scores=asym_scores,
+        )
+        self.assertEqual(ra["xai"]["side_xai"]["abstention_reason"], "pose_mismatch")
+
         # 7. front optimal |θ*| <= 5° -> angle_xai margin_below_noise
         front_scores = {-30.0: 0.0, -20.0: 0.2, -10.0: 0.5, 0.0: 1.0, 10.0: 0.5, 20.0: 0.2, 30.0: 0.0}
         r7 = evaluate_decision_and_xai(
@@ -477,6 +617,10 @@ class XaiAndFeedbackTests(unittest.TestCase):
             self.assertEqual(out, target)
             with self.assertRaises(ValueError):
                 append_feedback({**rec, "image": "forbidden"}, target)
+            with self.assertRaises(ValueError):
+                append_feedback({**rec, "raw_frame_b64": "abc"}, target)
+            with self.assertRaises(ValueError):
+                append_feedback({**rec, "user_selected_yaw_deg": float("nan")}, target)
 
             orig_open = Path.open
 

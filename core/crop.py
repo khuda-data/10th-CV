@@ -92,6 +92,8 @@ def compute_cheek_lighting(
     pts = np.asarray(landmarks_px, dtype=np.float32)[:, :2]
     lo = np.clip(np.floor(pts.min(axis=0)).astype(int), [0, 0], [w - 1, h - 1])
     hi = np.clip(np.ceil(pts.max(axis=0)).astype(int), [1, 1], [w, h])
+    hi = np.minimum(np.maximum(hi, lo + 1), [w, h])
+    lo = np.minimum(lo, hi - 1)
     face_w = max(1, int(hi[0] - lo[0]))
     half = max(6, int(0.06 * face_w))
 

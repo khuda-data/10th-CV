@@ -1,5 +1,15 @@
-"""8 flip-consistent MediaPipe geometric ratios mapped to canonical REGION_IDS."""
+"""8 flip-consistent MediaPipe geometric ratios mapped to canonical REGION_IDS.
+
+Under (horizontal_flip, yaw_deg -> -yaw_deg):
+  - 3 intrinsically symmetric ratios (ear_mean, nose_width_to_eye, jaw_taper_ratio) are even.
+  - 5 asymmetric L/R ratios (ear_diff, eye_width_ratio_diff, brow_eye_height_asym,
+    nose_offset_norm, mouth_corner_asym) are multiplied by pose_sign = -tanh(yaw_deg / 5.0),
+    making them EVEN under (horizontal_flip, yaw -> -yaw) while STILL flipping sign between
+    -theta and +theta so they survive linear flip-symmetrization S_sym without cancellation.
+"""
 from __future__ import annotations
+
+import math
 
 import numpy as np
 
@@ -14,17 +24,19 @@ GEOM_FEATURE_NAMES: tuple[str, ...] = (
     "mouth_corner_asym",
 )
 
-# +1: even (invariant under horizontal flip + L/R swap), -1: odd (sign-inverted).
-GEOM_FEATURE_PARITY: dict[str, int] = {
-    "ear_mean": 1,
-    "ear_diff": -1,
-    "eye_width_ratio_diff": -1,
-    "brow_eye_height_asym": -1,
-    "nose_offset_norm": -1,
-    "nose_width_to_eye": 1,
-    "jaw_taper_ratio": 1,
-    "mouth_corner_asym": -1,
-}
+# All 8 emitted features are even (+1) under joint (horizontal_flip, yaw -> -yaw)
+# because the 5 L/R ratios are pose-oriented by -tanh(yaw_deg / 5.0).
+GEOM_FEATURE_PARITY: dict[str, int] = {k: 1 for k in GEOM_FEATURE_NAMES}
+
+POSE_ORIENTED_FEATURES: frozenset[str] = frozenset(
+    {
+        "ear_diff",
+        "eye_width_ratio_diff",
+        "brow_eye_height_asym",
+        "nose_offset_norm",
+        "mouth_corner_asym",
+    }
+)
 
 # Region attribution for simultaneous masking during Layer-0 Shapley evaluation.
 GEOM_FEATURE_REGIONS: dict[str, str] = {
@@ -48,47 +60,52 @@ def extract_geom_features(
     yaw_deg: float,
     frame_is_mirrored: bool = False,
 ) -> dict[str, float]:
-    """Extract 8 flip-consistent geometric ratios from MediaPipe 468+ pixel landmarks.
+    """Extract 8 pose-oriented, flip-even geometric ratios from MediaPipe 468+ pixel landmarks.
 
-    When frame_is_mirrored=True, odd features are negated to match the unmirrored canonical frame.
+    When frame_is_mirrored=True, raw odd L/R diffs are negated before applying pose_sign
+    so the result matches the unmirrored canonical frame.
     """
-    del yaw_deg  # Signature retained per CONTRACTS.md Section 2.
     p = np.asarray(landmarks_px, dtype=np.float64)[:, :2]
+    # Negative canonical yaw exposes user's left cheek => pose_sign > 0.
+    pose_sign = -math.tanh(float(yaw_deg) / 5.0)
+    mirror_mult = -1.0 if frame_is_mirrored else 1.0
 
     # Right side in unmirrored image = viewer left; Left side = viewer right.
     w_eye_r = _dist(p[33], p[133])
     w_eye_l = _dist(p[263], p[362])
-    ear_r = _dist(p[159], p[145]) / max(1e-6, w_eye_r)
-    ear_l = _dist(p[386], p[374]) / max(1e-6, w_eye_l)
+    ear_r = _dist(p[159], p[145]) / max(1.0, w_eye_r)
+    ear_l = _dist(p[386], p[374]) / max(1.0, w_eye_l)
 
     eye_r_center = 0.5 * (p[33] + p[133])
     eye_l_center = 0.5 * (p[263] + p[362])
     eye_mid_x = 0.5 * (eye_r_center[0] + eye_l_center[0])
     inter_ocular = _dist(eye_r_center, eye_l_center)
 
-    face_h = max(1e-6, _dist(p[10], p[152]))
-    zygoma_w = max(1e-6, _dist(p[234], p[454]))
+    face_h = max(1.0, _dist(p[10], p[152]))
+    zygoma_w = max(1.0, _dist(p[234], p[454]))
 
     h_brow_r = abs(float(eye_r_center[1] - p[105, 1]))
     h_brow_l = abs(float(eye_l_center[1] - p[334, 1]))
 
-    feats = {
-        "ear_mean": 0.5 * (ear_l + ear_r),
+    raw_odd = {
         "ear_diff": ear_l - ear_r,
-        "eye_width_ratio_diff": (w_eye_l - w_eye_r) / max(1e-6, w_eye_l + w_eye_r),
+        "eye_width_ratio_diff": (w_eye_l - w_eye_r) / max(1.0, w_eye_l + w_eye_r),
         "brow_eye_height_asym": (h_brow_l - h_brow_r) / face_h,
         "nose_offset_norm": (float(p[1, 0]) - float(eye_mid_x)) / zygoma_w,
-        "nose_width_to_eye": _dist(p[102], p[331]) / max(1e-6, inter_ocular),
-        "jaw_taper_ratio": _dist(p[172], p[397]) / zygoma_w,
         "mouth_corner_asym": (float(p[291, 1]) - float(p[61, 1])) / face_h,
     }
-    if frame_is_mirrored:
-        feats = flip_geom_features(feats)
+    feats = {
+        "ear_mean": 0.5 * (ear_l + ear_r),
+        "nose_width_to_eye": _dist(p[102], p[331]) / max(1.0, inter_ocular),
+        "jaw_taper_ratio": _dist(p[172], p[397]) / zygoma_w,
+    }
+    for k, v in raw_odd.items():
+        feats[k] = float(mirror_mult * v * pose_sign)
     return {k: float(feats[k]) for k in GEOM_FEATURE_NAMES}
 
 
 def flip_geom_features(feats: dict[str, float]) -> dict[str, float]:
-    """Apply exact horizontal-flip parity transform to geometric features."""
+    """Apply exact joint (horizontal_flip, yaw -> -yaw) parity transform to geometric features."""
     return {k: float(GEOM_FEATURE_PARITY[k] * float(feats[k])) for k in GEOM_FEATURE_NAMES}
 
 

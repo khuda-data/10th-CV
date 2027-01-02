@@ -8,11 +8,35 @@ import cv2
 import numpy as np
 
 try:
-    from core.geometry import flip_geom_features, geom_dict_to_vector, mask_geom_features
-    from core.masks import CANVAS_ID, REGION_IDS, flip_region_masks, kept_patch_mask, rasterize_region_pixel_masks
+    from core.geometry import (
+        GEOM_FEATURE_NAMES,
+        flip_geom_features,
+        geom_dict_to_vector,
+        mask_geom_features,
+    )
+    from core.masks import (
+        CANVAS_ID,
+        FACE_OVAL_IDX,
+        REGION_IDS,
+        flip_region_masks,
+        kept_patch_mask,
+        rasterize_region_pixel_masks,
+    )
 except ImportError:  # pragma: no cover
-    from geometry import flip_geom_features, geom_dict_to_vector, mask_geom_features
-    from masks import CANVAS_ID, REGION_IDS, flip_region_masks, kept_patch_mask, rasterize_region_pixel_masks
+    from geometry import (
+        GEOM_FEATURE_NAMES,
+        flip_geom_features,
+        geom_dict_to_vector,
+        mask_geom_features,
+    )
+    from masks import (
+        CANVAS_ID,
+        FACE_OVAL_IDX,
+        REGION_IDS,
+        flip_region_masks,
+        kept_patch_mask,
+        rasterize_region_pixel_masks,
+    )
 
 BackboneFn = Callable[[np.ndarray, np.ndarray | None], np.ndarray]
 
@@ -23,6 +47,14 @@ def angle_spline_basis(yaw_deg: float, max_yaw: float = 30.0) -> np.ndarray:
     return np.array([u, u * u, u * u * u], dtype=np.float32)
 
 
+def _face_oval_mask(landmarks_crop_px: np.ndarray, h: int, w: int) -> np.ndarray:
+    pts = np.asarray(landmarks_crop_px, dtype=np.float32)[list(FACE_OVAL_IDX), :2]
+    hull = cv2.convexHull(pts).reshape(-1, 2)
+    canvas = np.zeros((h, w), dtype=np.float32)
+    cv2.fillConvexPoly(canvas, np.round(hull).astype(np.int32), 1.0)
+    return canvas > 0.5
+
+
 def occlude_pixels(
     crop_rgb: np.ndarray,
     landmarks_crop_px: np.ndarray,
@@ -30,25 +62,30 @@ def occlude_pixels(
     *,
     fill_mode: str = "face_mean_rgb",
 ) -> np.ndarray:
-    """Occlude one of the 4 canonical slots (eyes_brows, nose, jaw_lower, skin_global)."""
+    """Occlude one of the 4 mutually exclusive canonical slots (eyes_brows, nose, jaw_lower, skin_global)."""
     h, w = crop_rgb.shape[:2]
     reg_px = rasterize_region_pixel_masks(landmarks_crop_px, image_size=h)
-    if region_id in REGION_IDS:
-        target = reg_px[REGION_IDS.index(region_id)] > 0.5
-    elif region_id == CANVAS_ID:
-        pts = np.asarray(landmarks_crop_px, dtype=np.float32)[:, :2]
-        face_hull = cv2.convexHull(pts).reshape(-1, 2)
-        face_canvas = np.zeros((h, w), dtype=np.float32)
-        cv2.fillConvexPoly(face_canvas, np.round(face_hull).astype(np.int32), 1.0)
-        target = (face_canvas > 0.5) & ~(reg_px.max(axis=0) > 0.5)
-    else:
+    eyes_m = reg_px[0] > 0.5
+    nose_m = (reg_px[1] > 0.5) & ~eyes_m
+    jaw_m = (reg_px[2] > 0.5) & ~eyes_m & ~nose_m
+    face_m = _face_oval_mask(landmarks_crop_px, h, w)
+
+    slot_map = {
+        "eyes_brows": eyes_m,
+        "nose": nose_m,
+        "jaw_lower": jaw_m,
+        CANVAS_ID: face_m & ~(eyes_m | nose_m | jaw_m),
+    }
+    if region_id not in slot_map:
         raise ValueError(f"Unknown occlusion slot: {region_id}")
+    target = slot_map[region_id]
 
     out = crop_rgb.copy()
     if not target.any():
         return out
     if fill_mode == "face_mean_rgb":
-        fill_color = np.round(crop_rgb.reshape(-1, 3).mean(axis=0)).astype(crop_rgb.dtype)
+        sample_px = crop_rgb[face_m] if face_m.any() else crop_rgb.reshape(-1, 3)
+        fill_color = np.round(sample_px.mean(axis=0)).astype(crop_rgb.dtype)
         out[target] = fill_color
     elif fill_mode == "gaussian_blur":
         blurred = cv2.GaussianBlur(crop_rgb, (0, 0), sigmaX=15.0, sigmaY=15.0)
@@ -67,6 +104,11 @@ class UnifiedScorer:
         weights: dict[str, np.ndarray],
         backbone_fn: BackboneFn,
     ) -> None:
+        if tuple(manifest.get("geom_feature_names", ())) != GEOM_FEATURE_NAMES:
+            raise ValueError(
+                f"manifest geom_feature_names mismatch: expected {GEOM_FEATURE_NAMES}, "
+                f"got {tuple(manifest.get('geom_feature_names', ()))}"
+            )
         self.manifest = manifest
         self.weights = weights
         self.backbone_fn = backbone_fn
@@ -133,6 +175,7 @@ class UnifiedScorer:
         crop_flip = np.ascontiguousarray(crop_rgb[:, ::-1, :])
         mask_flip = flip_region_masks(discrete_masks)
         geom_flip = flip_geom_features(geom_feats)
+        baseline_flip = flip_geom_features(geom_baseline) if geom_baseline is not None else None
         s_flip = self.score_single(
             crop_flip,
             mask_flip,
@@ -140,7 +183,7 @@ class UnifiedScorer:
             geom_flip,
             sweep_scut_mean=sweep_scut_mean,
             dropped_regions=dropped_regions,
-            geom_baseline=geom_baseline,
+            geom_baseline=baseline_flip,
         )
         return 0.5 * (s_orig + s_flip)
 
@@ -174,21 +217,23 @@ class FrozenDinov2PatchBackbone:
 
             keep_flat = torch.from_numpy(np.asarray(keep_patch_mask, dtype=bool).reshape(-1)).to(self.device)
             emb = self.model.embeddings
-            patch_tokens = emb.patch_embeddings(x)
-            cls_tokens = emb.cls_token.expand(1, -1, -1)
-            seq = torch.cat((cls_tokens, patch_tokens), dim=1)
-            pos = emb.position_embeddings[:, : seq.shape[1], :]
             if self.token_mode == "drop":
-                cls_tok = seq[:, :1, :] + pos[:, :1, :]
-                kept_tok = seq[:, 1:, :][:, keep_flat, :] + pos[:, 1:, :][:, keep_flat, :]
-                hidden = torch.cat((cls_tok, kept_tok), dim=1)
+                if not bool(keep_flat.any()):
+                    raise ValueError("At least one patch must remain kept in token_mode='drop'.")
+                hidden_full = emb(x)
+                hidden = torch.cat((hidden_full[:, :1, :], hidden_full[:, 1:, :][:, keep_flat, :]), dim=1)
             else:
-                hidden = seq + pos
+                _, _, height, width = x.shape
+                patch_tokens = emb.patch_embeddings(x)
                 mask_tok = getattr(emb, "mask_token", None)
                 if mask_tok is not None:
-                    hidden[:, 1:, :][:, ~keep_flat, :] = mask_tok.to(hidden.dtype)
+                    repl = mask_tok.to(patch_tokens.dtype).view(1, 1, -1).expand_as(patch_tokens)
                 else:
-                    hidden[:, 1:, :][:, ~keep_flat, :] = 0.0
+                    repl = torch.zeros_like(patch_tokens)
+                patch_tokens = torch.where((~keep_flat).view(1, -1, 1), repl, patch_tokens)
+                cls_tokens = emb.cls_token.to(patch_tokens.dtype).expand(1, -1, -1)
+                seq = torch.cat((cls_tokens, patch_tokens), dim=1)
+                hidden = seq + emb.interpolate_pos_encoding(seq, height, width).to(seq.dtype)
             enc = self.model.encoder(hidden).last_hidden_state
             enc = self.model.layernorm(enc)
             return enc[0, 1:, :].mean(dim=0).detach().cpu().numpy().astype(np.float32)

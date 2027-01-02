@@ -8,7 +8,17 @@ from typing import Any
 
 import numpy as np
 
+try:
+    from core.geometry import GEOM_FEATURE_NAMES
+    from core.masks import REGION_IDS
+    from core.pose import YAW_SIGN_CONVENTION
+except ImportError:  # pragma: no cover
+    from geometry import GEOM_FEATURE_NAMES
+    from masks import REGION_IDS
+    from pose import YAW_SIGN_CONVENTION
+
 SCHEMA_VERSION = "selfie_bundle_v1"
+MAX_SUBSPACE_K = 8
 REQUIRED_MANIFEST_KEYS: tuple[str, ...] = (
     "schema_version",
     "artifact_id",
@@ -35,6 +45,17 @@ REQUIRED_WEIGHT_KEYS: tuple[str, ...] = (
     "spline_knots",
 )
 VALID_XAI_METHODS = frozenset({"layer0_shapley_3region", "pixel_occlusion_4region"})
+REQUIRED_CALIBRATION_KEYS: tuple[str, ...] = (
+    "gaussian_sigma_deg",
+    "lighting_warn_threshold",
+    "sigma_side",
+    "sigma_angle",
+    "sigma_phi",
+    "side_abstain_k",
+    "angle_band_k",
+    "xai_abstain_k",
+    "yaw_range_deg",
+)
 
 
 def sha256_file(path: str | Path) -> str:
@@ -45,6 +66,52 @@ def sha256_file(path: str | Path) -> str:
     return h.hexdigest()
 
 
+def _validate_manifest(manifest: dict[str, Any]) -> None:
+    missing = [k for k in REQUIRED_MANIFEST_KEYS if k not in manifest]
+    if missing:
+        raise ValueError(f"manifest missing required keys: {missing}")
+    if manifest["schema_version"] != SCHEMA_VERSION:
+        raise ValueError(f"Unsupported schema_version: {manifest['schema_version']}")
+
+    bb = manifest["backbone"]
+    if not isinstance(bb, dict) or "backbone_id" not in bb or "pooling" not in bb:
+        raise ValueError("manifest.backbone must contain 'backbone_id' and 'pooling'.")
+
+    pp = manifest["preprocess"]
+    if not isinstance(pp, dict):
+        raise ValueError("manifest.preprocess must be a dict.")
+    if pp.get("yaw_sign_convention") != YAW_SIGN_CONVENTION:
+        raise ValueError(
+            f"manifest.preprocess.yaw_sign_convention must be '{YAW_SIGN_CONVENTION}', "
+            f"got {pp.get('yaw_sign_convention')}"
+        )
+    if pp.get("sprite_sign_mult") not in (-1, 1):
+        raise ValueError(f"manifest.preprocess.sprite_sign_mult must be -1 or 1, got {pp.get('sprite_sign_mult')}")
+
+    regs = manifest["regions"]
+    if not isinstance(regs, dict) or list(regs.get("ids", [])) != list(REGION_IDS):
+        raise ValueError(f"manifest.regions.ids must equal {list(REGION_IDS)}.")
+
+    xai = manifest["xai"]
+    if not isinstance(xai, dict) or xai.get("method") not in VALID_XAI_METHODS:
+        raise ValueError(f"Invalid xai.method: {xai.get('method') if isinstance(xai, dict) else xai}")
+
+    cal = manifest["calibration"]
+    if not isinstance(cal, dict):
+        raise ValueError("manifest.calibration must be a dict.")
+    cal_missing = [k for k in REQUIRED_CALIBRATION_KEYS if k not in cal]
+    if cal_missing:
+        raise ValueError(f"manifest.calibration missing required keys: {cal_missing}")
+    s_phi = cal["sigma_phi"]
+    if not isinstance(s_phi, dict) or any(r not in s_phi for r in REGION_IDS):
+        raise ValueError(f"manifest.calibration.sigma_phi must contain all {list(REGION_IDS)}.")
+    if tuple(manifest["geom_feature_names"]) != GEOM_FEATURE_NAMES:
+        raise ValueError(
+            f"manifest.geom_feature_names must equal {GEOM_FEATURE_NAMES}, "
+            f"got {tuple(manifest['geom_feature_names'])}"
+        )
+
+
 def _validate_arrays(weights: dict[str, np.ndarray], num_geom: int) -> None:
     missing = [k for k in REQUIRED_WEIGHT_KEYS if k not in weights]
     if missing:
@@ -53,10 +120,14 @@ def _validate_arrays(weights: dict[str, np.ndarray], num_geom: int) -> None:
         arr = weights[k]
         if arr.dtype != np.float32:
             raise ValueError(f"weights['{k}'] must be float32, got {arr.dtype}")
+        if not bool(np.all(np.isfinite(arr))):
+            raise ValueError(f"weights['{k}'] contains non-finite values.")
 
     p = weights["P"]
-    if p.ndim != 2 or p.shape[0] != 768 or p.shape[1] < 1:
-        raise ValueError(f"weights['P'] must have shape (768, k), got {p.shape}")
+    if p.ndim != 2 or p.shape[0] != 768 or not (1 <= int(p.shape[1]) <= MAX_SUBSPACE_K):
+        raise ValueError(
+            f"weights['P'] must have shape (768, k) with 1 <= k <= {MAX_SUBSPACE_K}, got {p.shape}"
+        )
     k_dim = int(p.shape[1])
     if weights["scut_w"].shape != (768,):
         raise ValueError(f"weights['scut_w'] must have shape (768,), got {weights['scut_w'].shape}")
@@ -71,6 +142,8 @@ def _validate_arrays(weights: dict[str, np.ndarray], num_geom: int) -> None:
             raise ValueError(
                 f"weights['{name}'] expected shape ({expected_d},), got {weights[name].shape}"
             )
+    if not bool(np.all(weights["scaler_std"] > 0.0)):
+        raise ValueError("weights['scaler_std'] must be strictly positive.")
     if weights["head_b"].shape != ():
         raise ValueError(f"weights['head_b'] must be scalar (), got {weights['head_b'].shape}")
 
@@ -80,24 +153,20 @@ def save_bundle(
     manifest: dict[str, Any],
     arrays: dict[str, np.ndarray],
 ) -> tuple[Path, Path]:
-    """Save float32 weights.npz and SHA-256-sealed manifest.json into bundle_dir."""
+    """Validate manifest + arrays, then save float32 weights.npz and SHA-256-sealed manifest.json."""
     out = Path(bundle_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    w_dict = {k: np.asarray(arrays[k], dtype=np.float32) for k in REQUIRED_WEIGHT_KEYS}
-    num_geom = len(manifest["geom_feature_names"])
-    _validate_arrays(w_dict, num_geom)
-
-    weights_path = out / "weights.npz"
-    np.savez(str(weights_path), **w_dict)
-
     sealed = dict(manifest)
     sealed["schema_version"] = SCHEMA_VERSION
+    sealed.setdefault("weights_sha256", "0" * 64)
+    _validate_manifest(sealed)
+
+    w_dict = {k: np.asarray(arrays[k], dtype=np.float32) for k in REQUIRED_WEIGHT_KEYS}
+    _validate_arrays(w_dict, len(sealed["geom_feature_names"]))
+
+    out.mkdir(parents=True, exist_ok=True)
+    weights_path = out / "weights.npz"
+    np.savez(str(weights_path), **w_dict)
     sealed["weights_sha256"] = sha256_file(weights_path)
-    missing = [k for k in REQUIRED_MANIFEST_KEYS if k not in sealed]
-    if missing:
-        raise ValueError(f"manifest missing required keys: {missing}")
-    if sealed["xai"]["method"] not in VALID_XAI_METHODS:
-        raise ValueError(f"Invalid xai.method: {sealed['xai']['method']}")
 
     manifest_path = out / "manifest.json"
     manifest_path.write_text(json.dumps(sealed, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -117,13 +186,7 @@ def load_bundle(
         raise FileNotFoundError(f"Bundle incomplete in {root}: need manifest.json and weights.npz")
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    missing = [k for k in REQUIRED_MANIFEST_KEYS if k not in manifest]
-    if missing:
-        raise ValueError(f"manifest.json missing required keys: {missing}")
-    if manifest["schema_version"] != SCHEMA_VERSION:
-        raise ValueError(f"Unsupported schema_version: {manifest['schema_version']}")
-    if manifest["xai"]["method"] not in VALID_XAI_METHODS:
-        raise ValueError(f"Unsupported xai.method: {manifest['xai']['method']}")
+    _validate_manifest(manifest)
 
     actual_sha = sha256_file(weights_path)
     if actual_sha != manifest["weights_sha256"]:
