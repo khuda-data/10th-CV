@@ -2,112 +2,169 @@
 <html lang="ko">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="session" content="__TOKEN__"><title>SelfiePreference · 나의 셀카 각도</title>
+<meta name="session" content="__TOKEN__"><title>SelfiePreference V4 · 나의 셀카 각도와 이유</title>
 <link rel="icon" href="/mark.svg"><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script>
 </head>
 <body>
-<header><div class="logo"><img src="/mark.svg" alt="">SelfiePreference <small>V3</small></div>
-<div class="privacy"><svg width="15" height="17" viewBox="0 0 16 18" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="7" width="12" height="9" rx="2"/><path d="M5 7V5a3 3 0 116 0v2m-3 3v3"/></svg>내 컴퓨터에서만 분석</div><button id="retake" class="reset" hidden>↻　다시 촬영</button></header>
+<header>
+  <div class="logo"><img src="/mark.svg" alt="">SelfiePreference <small>V4</small></div>
+  <div class="privacy"><svg width="15" height="17" viewBox="0 0 16 18" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="7" width="12" height="9" rx="2"/><path d="M5 7V5a3 3 0 116 0v2m-3 3v3"/></svg>내 컴퓨터에서만 분석</div>
+  <button id="retake" class="reset" hidden>↻　다시 촬영</button>
+</header>
 <main>
 <section id="home" class="hero">
-<div class="intro">
-<div class="kicker"><i></i> SELFIE ANGLE GUIDE</div>
-<h1>나에게 어울리는<br><em>셀카 각도</em> 찾기</h1>
-<p>정면에서 양쪽으로 고개를 천천히 돌려 보세요.<br>17개 각도 중 어느 쪽이 잘 나오는지 비교해 드려요.</p>
-<button class="primary" id="start">카메라 미리보기 <span>→</span></button>
-<div class="note">카메라 권한이 필요해요. 영상은 녹화하지 않아요.</div>
-</div>
-<div class="art" aria-hidden="true">
-<svg viewBox="0 0 500 458" fill="none">
-<defs>
-<pattern id="dots" width="14" height="14" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="#97b6ac"/></pattern>
-<pattern id="grain" width="26" height="26" patternUnits="userSpaceOnUse"><path d="M2 20h2M14 6h1" stroke="#fff" opacity=".28"/></pattern>
-<clipPath id="coverMask"><rect x="113" y="59" width="270" height="284" rx="8"/></clipPath>
-</defs>
-<rect x="12" y="56" width="476" height="338" rx="120" fill="url(#dots)"/>
-<g transform="rotate(10 265 225)"><rect x="135" y="46" width="307" height="360" rx="14" fill="#18423d"/><rect x="151" y="62" width="275" height="286" rx="7" fill="#74b3a4"/><path d="M362 369h52" stroke="#fff" stroke-width="5" stroke-linecap="round"/></g>
-<g transform="rotate(-7 245 214)">
-<rect x="100" y="52" width="306" height="360" rx="13" fill="#183e38" opacity=".15"/>
-<rect x="95" y="42" width="306" height="360" rx="13" fill="#fffef8" stroke="#193d37" stroke-width="2"/>
-<g clip-path="url(#coverMask)">
-<rect x="113" y="59" width="270" height="284" fill="#ffb58d"/>
-<circle cx="260" cy="210" r="117" fill="#ffdbb3"/>
-<path d="M158 354c9-49 48-44 27-96-20-48-15-120 22-142 40-25 107-13 116 39 7 48-29 82-7 119 25 41 12 77 12 77" fill="#183c38"/>
-<path d="M127 359c3-52 59-70 94-74l50-2c50 8 80 39 90 76" fill="#237b70"/>
-<path d="M159 318c23 21 56 23 64 12m94-23-15 31m-118-36c9 15 26 20 36 20" stroke="#85c5af" stroke-width="4"/>
-<path d="M216 222l-5 64c-12 25 69 34 65-1l-18-62" fill="#e58d6e"/>
-<path d="M213 243q8 34 53 38l-4-42" fill="#c96852"/>
-<path d="M221 140q69-26 84 29l4 33 13 26q0 4-14 6c-5 25-14 41-28 42-25-1-49-25-58-37-32 10-43-42-13-38l2-26" fill="#ffb18c" stroke="#153b36" stroke-width="2.5"/>
-<path d="M197 203q8-8 21 8l5 9c-1-23 32-25 46-64 13 20 39 17 44 44 13-40-13-93-62-84-45 7-64 32-54 87" fill="#183c38"/>
-<path d="M187 193q-1-50 44-61m-35 41q6-20 26-28" stroke="#3e6961" stroke-width="3" stroke-linecap="round"/>
-<g stroke="#183c38" stroke-width="3.5" stroke-linecap="round">
-<path d="M259 195q12-8 23-3m12 2 9 3m-43 12 3 2q10-5 16-1m18 1 6 2m-20 32q10 6 18 0m-99-33q8-4 12 10"/></g>
-<ellipse cx="272" cy="214" rx="3.6" ry="5.4" fill="#183c38"/><ellipse cx="301" cy="216" rx="2.4" ry="4.1" fill="#183c38"/>
-<ellipse cx="255" cy="232" rx="14" ry="7" fill="#f17964" opacity=".7"/>
-<circle cx="210" cy="236" r="6" fill="#ffdf83" stroke="#173c38" stroke-width="2"/>
-<rect x="113" y="59" width="270" height="284" fill="url(#grain)"/>
-<path d="M137 111V84h27m168 0h27v27m0 179v27h-27m-168 0h-27v-27" stroke="white" stroke-width="4"/>
-</g>
-<path d="M130 370h236" stroke="#b4c7c0" stroke-width="2"/><path d="M248 361v18m-59-14v10m118-10v10" stroke="#173c38" stroke-width="2"/>
-<circle cx="307" cy="370" r="9" fill="#f66140"/></g>
-<g fill="#ff7049" stroke="#173c38" stroke-width="2"><path d="M86 24q5 45 48 49-42 4-48 48-5-43-47-48 42-5 47-49Z"/><path d="M420 257q3 28 30 31-26 3-30 31-4-28-30-31 26-3 30-31Z"/></g>
-<g transform="rotate(-9 388 374)"><rect x="325" y="350" width="125" height="53" rx="26" fill="#ffdf83" stroke="#173c38" stroke-width="2"/><text x="387" y="384" text-anchor="middle" font-family="Arial" font-weight="bold" font-size="24" fill="#173c38">± 40°</text></g></svg>
-</div>
-</section>
-<div id="steps"><div><b>01</b>각도별 자동 촬영</div><div><b>02</b>선호 사진 선택</div><div><b>03</b>내 각도 확인</div></div>
-<section id="capture" hidden>
-<div class="sectiontitle"><div><small>01　/　촬영</small><h2 id="goal">정면을 바라보세요</h2></div><button class="reset">취소</button></div>
-<div class="camera"><div class="screen"><video autoplay playsinline muted></video><div class="oval"></div><div id="actual"></div></div>
-<div class="guide"><small id="counter">미리보기</small><h2 id="motion">카메라 준비 중</h2><p id="hint" role="status">카메라 권한을 허용해 주세요.</p>
-<div id="ticks"></div><div class="ends"><span>← 왼쪽으로 회전</span><span>오른쪽으로 회전 →</span></div>
-<p class="fine">카메라를 눈높이에 고정하고 얼굴 양쪽에 고르게 빛을 받으세요. 목표마다 3장을 모으면 다음 칸으로 넘어가요.</p>
-<button id="go" class="primary" disabled>자동 촬영 시작 <span>→</span></button><div id="live" class="note"></div></div></div>
-</section>
-<section id="choose" hidden>
-<div class="sectiontitle"><div><small>02　/　취향 선택</small><h2>마음에 드는 사진이 있나요?</h2></div><button class="reset">다시 촬영</button></div>
-<p>가장 마음에 드는 한 장을 골라 주세요. 선택하지 않아도 추천을 받을 수 있어요.</p>
-<div id="photos"></div>
-<div class="prefs"><div><b>평소 선호하는 쪽</b><div id="dirs"><button data-d="0" aria-pressed="true">없음</button><button data-d="1">왼얼사</button><button data-d="-1">오얼사</button></div></div>
-<label><b>취향 반영 강도　<output id="pct">30%</output></b><input type="range" id="weight" min="0" max="100" step="5" value="30"></label></div>
-<div class="bar"><div><b id="progress" role="status"></b><progress max="1" value="0"></progress></div><button id="resultBtn" class="primary">추천 결과 보기 <span>→</span></button></div>
-</section>
-<section id="result" hidden>
-<article class="best">
-  <div id="portrait" aria-hidden="true"><img id="angleSheet" hidden src="/angles.webp" alt="">
-    <canvas id="head" width="540" height="480"></canvas></div>
-  <div class="bestCopy">
-    <div class="bestLabel">✦　나의 베스트 앵글</div>
-    <h2><span id="side"></span> <strong id="degrees"></strong></h2>
-    <svg id="dial" viewBox="0 0 360 106" aria-hidden="true">
-      <g id="marks" stroke="#f7f7ef"></g>
-      <g id="pointer" fill="#ff9061" stroke="#ff9061">
-        <path d="M180 10V68" stroke-width="3"/><circle cx="180" cy="10" r="4"/>
-      </g>
-      <g fill="#fffefa" text-anchor="middle" font-size="12">
-        <text x="32" y="100">오얼사 40°</text><text x="180" y="91">정면</text><text x="328" y="100">왼얼사 40°</text>
-      </g>
-    </svg>
-    <p id="personalNote">비슷하게 잘 나온 사진들 중에서 취향을 반영해 골랐어요.</p>
+  <div class="intro">
+    <div class="kicker"><i></i> SELFIE ANGLE GUIDE · V4</div>
+    <h1>나에게 어울리는<br><em>셀카 각도</em>와 이유</h1>
+    <p>정면에서 양쪽(±30°)으로 고개를 천천히 돌려 보세요.<br>단일 AI가 최적 각도·왼얼/오얼 판정과<br>어느 얼굴 부위가 근거였는지 함께 설명해 드려요.</p>
+    <button class="primary" id="start">카메라 시작하기 <span>→</span></button>
+    <div class="note">카메라 권한이 필요해요. 영상은 서버로 전송·저장되지 않아요.</div>
   </div>
-</article>
-<div class="galleryTitle">
-  <h3>각도별로 비교해 보기</h3>
-  <div><button id="earlier" aria-label="이전 사진들">‹</button> <button id="later" aria-label="다음 사진들">›</button></div>
-</div>
-<div id="strip" aria-label="촬영한 각도별 사진" role="group"></div>
-<dialog id="zoom" aria-labelledby="zoomTitle">
-  <div class="bar"><b id="zoomTitle"></b><button id="dismiss" aria-label="닫기" autofocus>×</button></div>
-  <img id="largePhoto" alt="">
-  <div class="bar"><button id="prevPhoto">‹ 이전</button><span id="position"></span><button id="nextPhoto">다음 ›</button></div>
-</dialog>
-<div class="resultTools">
-<details id="compare">
-  <summary>어떻게 추천하나요?</summary>
-  <p>같은 각도에서 찍은 양쪽 얼굴을 비교한 뒤, 더 잘 나온 쪽에서 한 장을 골라요. 양쪽이 비슷하면 정면을 포함해 모든 사진을 살펴봐요.</p>
-  <p>비슷하게 잘 나온 사진이 여러 장이면 고른 사진과 선호하는 방향을 참고해요.</p>
-</details>
-<div class="actions"><button id="edit">취향 변경</button><button id="save" class="primary">결과 저장</button></div></div><p id="saved"></p>
+  <div class="art" aria-hidden="true">
+    <svg viewBox="0 0 500 458" fill="none">
+      <defs>
+        <pattern id="dots" width="14" height="14" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="#97b6ac"/></pattern>
+        <pattern id="grain" width="26" height="26" patternUnits="userSpaceOnUse"><path d="M2 20h2M14 6h1" stroke="#fff" opacity=".28"/></pattern>
+        <clipPath id="coverMask"><rect x="113" y="59" width="270" height="284" rx="8"/></clipPath>
+      </defs>
+      <rect x="12" y="56" width="476" height="338" rx="120" fill="url(#dots)"/>
+      <g transform="rotate(10 265 225)"><rect x="135" y="46" width="307" height="360" rx="14" fill="#18423d"/><rect x="151" y="62" width="275" height="286" rx="7" fill="#74b3a4"/><path d="M362 369h52" stroke="#fff" stroke-width="5" stroke-linecap="round"/></g>
+      <g transform="rotate(-7 245 214)">
+        <rect x="100" y="52" width="306" height="360" rx="13" fill="#183e38" opacity=".15"/>
+        <rect x="95" y="42" width="306" height="360" rx="13" fill="#fffef8" stroke="#193d37" stroke-width="2"/>
+        <g clip-path="url(#coverMask)">
+          <rect x="113" y="59" width="270" height="284" fill="#ffb58d"/>
+          <circle cx="260" cy="210" r="117" fill="#ffdbb3"/>
+          <path d="M158 354c9-49 48-44 27-96-20-48-15-120 22-142 40-25 107-13 116 39 7 48-29 82-7 119 25 41 12 77 12 77" fill="#183c38"/>
+          <path d="M127 359c3-52 59-70 94-74l50-2c50 8 80 39 90 76" fill="#237b70"/>
+          <path d="M221 140q69-26 84 29l4 33 13 26q0 4-14 6c-5 25-14 41-28 42-25-1-49-25-58-37-32 10-43-42-13-38l2-26" fill="#ffb18c" stroke="#153b36" stroke-width="2.5"/>
+          <ellipse cx="272" cy="214" rx="3.6" ry="5.4" fill="#183c38"/><ellipse cx="301" cy="216" rx="2.4" ry="4.1" fill="#183c38"/>
+          <rect x="113" y="59" width="270" height="284" fill="url(#grain)"/>
+          <path d="M137 111V84h27m168 0h27v27m0 179v27h-27m-168 0h-27v-27" stroke="white" stroke-width="4"/>
+        </g>
+        <path d="M130 370h236" stroke="#b4c7c0" stroke-width="2"/><path d="M248 361v18m-59-14v10m118-10v10" stroke="#173c38" stroke-width="2"/>
+        <circle cx="307" cy="370" r="9" fill="#f66140"/>
+      </g>
+      <g transform="rotate(-9 388 374)"><rect x="325" y="350" width="125" height="53" rx="26" fill="#ffdf83" stroke="#173c38" stroke-width="2"/><text x="387" y="384" text-anchor="middle" font-family="Arial" font-weight="bold" font-size="24" fill="#173c38">± 30°</text></g>
+    </svg>
+  </div>
 </section>
+<div id="steps"><div><b>01</b>자유 회전 촬영 (±30°)</div><div><b>02</b>단일 AI 점수·XAI 분석</div><div><b>03</b>최적 각도와 이유 확인</div></div>
+
+<section id="capture" hidden>
+  <div class="sectiontitle">
+    <div><small>01　/　자유 회전 촬영</small><h2 id="goal">정면에서 시작해 좌우로 돌려 보세요</h2></div>
+    <button class="reset">취소</button>
+  </div>
+  <div class="camera">
+    <div class="screen"><video autoplay playsinline muted></video><div class="oval"></div><div id="actual"></div></div>
+    <div class="guide">
+      <small id="counter">미리보기</small>
+      <h2 id="motion">카메라 준비 중</h2>
+      <div id="lightPill" class="pill pill-neutral">조명 측정 대기</div>
+      <p id="hint" role="status">카메라 권한을 허용해 주세요.</p>
+      <div id="ticks" class="ticks-7"></div>
+      <div class="ends"><span>← 왼쪽 얼굴(-30°)</span><span>정면</span><span>오른쪽 얼굴(+30°) →</span></div>
+      <p class="fine">정면(0°)과 양쪽 대칭 2쌍 이상을 모으면 바로 분석할 수 있어요. 7구간을 다 채우면 자동으로 분석을 시작해요.</p>
+      <button id="go" class="primary" disabled>촬영 시작 <span>→</span></button>
+      <button id="finishBtn" class="primary" hidden disabled>촬영 완료 · 분석하기 <span>→</span></button>
+      <div id="live" class="note"></div>
+    </div>
+  </div>
+</section>
+
+<section id="analyzing" hidden class="analyzing-box">
+  <div class="kicker"><i></i> ANALYZING</div>
+  <h2>각도별 점수와 부위별 근거를 계산하고 있어요</h2>
+  <p id="anProgress" role="status">준비 중…</p>
+  <progress id="anBar" max="1" value="0"></progress>
+</section>
+
+<section id="result" hidden>
+  <article class="best">
+    <div id="portrait" aria-hidden="true">
+      <img id="angleSheet" hidden src="/angles.webp" alt="">
+      <canvas id="head" width="540" height="480"></canvas>
+    </div>
+    <div class="bestCopy">
+      <div class="bestLabel">✦　나의 베스트 앵글</div>
+      <h2 id="headline">-</h2>
+      <div class="meta-pills">
+        <span id="sideBadge" class="pill">-</span>
+        <span id="bandBadge" class="pill pill-neutral" hidden>-</span>
+        <span id="lightResultBadge" class="pill pill-warn" hidden>⚠ 측면 조명 경고</span>
+      </div>
+      <svg id="dial" viewBox="0 0 360 106" aria-hidden="true">
+        <g id="marks" stroke="#f7f7ef"></g>
+        <g id="pointer" fill="#ff9061" stroke="#ff9061"><path d="M180 10V68" stroke-width="3"/><circle cx="180" cy="10" r="4"/></g>
+        <g fill="#fffefa" text-anchor="middle" font-size="12">
+          <text x="36" y="100">오얼사 30°</text><text x="180" y="91">정면</text><text x="324" y="100">왼얼사 30°</text>
+        </g>
+      </svg>
+    </div>
+  </article>
+
+  <section class="xai-grid" aria-label="AI 판정 이유 설명">
+    <article class="xai-card">
+      <small>ANGLE XAI · 최적 각도 vs 정면(0°)</small>
+      <h3>왜 이 각도가 가장 잘 나왔나요?</h3>
+      <p id="angleExplain" class="xai-text"></p>
+      <div id="angleBars" class="xai-bars"></div>
+    </article>
+    <article class="xai-card">
+      <small>SIDE XAI · 최적 각도 vs 반대 대칭 각도</small>
+      <h3>왜 이쪽 얼굴인가요?</h3>
+      <p id="sideExplain" class="xai-text"></p>
+      <div id="sideBars" class="xai-bars"></div>
+    </article>
+  </section>
+
+  <article class="curve-card">
+    <small>SMOOTHED YAW CURVE</small>
+    <svg id="curveSvg" viewBox="0 0 600 180" role="img" aria-label="각도별 점수 곡선"></svg>
+  </article>
+
+  <div class="galleryTitle">
+    <h3>각도별로 비교해 보기</h3>
+    <div><button id="earlier" aria-label="이전 사진들">‹</button> <button id="later" aria-label="다음 사진들">›</button></div>
+  </div>
+  <div id="strip" aria-label="촬영한 각도별 사진" role="group"></div>
+  <dialog id="zoom" aria-labelledby="zoomTitle">
+    <div class="bar"><b id="zoomTitle"></b><button id="dismiss" aria-label="닫기" autofocus>×</button></div>
+    <img id="largePhoto" alt="">
+    <div class="bar"><button id="prevPhoto">‹ 이전</button><span id="position"></span><button id="nextPhoto">다음 ›</button></div>
+  </dialog>
+
+  <article class="feedback-card">
+    <div>
+      <b>이번 추천이 얼마나 만족스러웠나요? (선택)</b>
+      <small>원본 사진은 저장되지 않고 점수와 각도 수치만 기록돼요.</small>
+    </div>
+    <div class="fb-controls">
+      <div id="satBtns" role="group" aria-label="만족도 1~5점">
+        <button data-s="1">1</button><button data-s="2">2</button><button data-s="3">3</button><button data-s="4">4</button><button data-s="5">5</button>
+      </div>
+      <select id="fbYaw" aria-label="선호 각도">
+        <option value="">직접 고른 각도 (선택)</option>
+      </select>
+      <button id="fbSend" class="reset" disabled>의견 남기기</button>
+      <span id="fbStatus" class="note"></span>
+    </div>
+  </article>
+
+  <div class="resultTools">
+    <details id="compare">
+      <summary>설명은 어떻게 계산하나요?</summary>
+      <p>얼굴을 눈·눈썹, 코, 턱·하관, 얼굴 윤곽·피부톤 4개 영역으로 나눠 하나씩 가렸을 때 점수 차이가 얼마나 줄어드는지(개입 기반 기여도) 측정했어요.</p>
+      <p>조명 편차나 점수 차이가 오차 범위 이내이면 억지로 이유를 지어내지 않고 보류 사유를 그대로 알려드려요.</p>
+    </details>
+    <div class="actions"><button id="save" class="primary">결과 저장</button></div>
+  </div>
+  <p id="saved"></p>
+</section>
+
 <div id="error" hidden role="alert"><span></span><button class="reset">처음으로</button></div>
-<footer><span>SelfiePreference　·　KHUDA CV</span><span>결과 저장 시 사진 17쌍과 분석 결과가 내 기기에 저장돼요.</span></footer>
-</main></body></html>
+<footer><span>SelfiePreference V4　·　KHUDA CV</span><span>결과 저장 시 촬영 각도 이미지와 JSON/CSV 분석 결과가 내 기기에 저장돼요.</span></footer>
+</main>
+</body>
+</html>

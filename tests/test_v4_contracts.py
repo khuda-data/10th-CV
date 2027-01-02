@@ -42,6 +42,7 @@ from core.pose import (
     yaw_to_sprite_index,
 )
 from core.xai import (
+    build_korean_explanation,
     evaluate_decision_and_xai,
     exact_shapley_3region,
     loo_4slot,
@@ -459,6 +460,7 @@ class ArtifactAndModelTests(unittest.TestCase):
         bb_mask.torch = torch
         bb_mask.device = "cpu"
         bb_mask.token_mode = "mask"
+        bb_mask.pooling = "patch_mean_unnorm_768"
         bb_mask.model = _StubModel()
         bb_mask._mean = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
         bb_mask._std = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
@@ -471,6 +473,7 @@ class ArtifactAndModelTests(unittest.TestCase):
         bb_drop.torch = torch
         bb_drop.device = "cpu"
         bb_drop.token_mode = "drop"
+        bb_drop.pooling = "patch_mean_unnorm_768"
         bb_drop.model = _StubModel()
         bb_drop._mean = bb_mask._mean
         bb_drop._std = bb_mask._std
@@ -641,6 +644,80 @@ class XaiAndFeedbackTests(unittest.TestCase):
         train_ids = {"p001", "p002"}
         test_ids = {"p003", "p004"}
         self.assertTrue(train_ids.isdisjoint(test_ids))
+
+    def test_korean_explanation_and_1536_bundle(self):
+        # Verify real shipped weights/v4/ bundle loads cleanly (1536D cls_patch_mean_l2_1536)
+        v4_dir = Path(__file__).resolve().parents[1] / "weights" / "v4"
+        if v4_dir.is_dir():
+            m, w = load_bundle(v4_dir)
+            self.assertEqual(m["backbone"]["pooling"], "cls_patch_mean_l2_1536")
+            self.assertEqual(w["scut_w"].shape, (1536,))
+            self.assertEqual(w["P"].shape, (1536, 1))
+            self.assertEqual(m["xai"]["method"], "pixel_occlusion_4region")
+
+        cal = _sample_manifest()["calibration"]
+        cal["sigma_phi"] = {"eyes_brows": 0.04, "nose": 0.04, "jaw_lower": 0.04, "skin_global": 0.04}
+        scores = {-30.0: 0.1, -20.0: 0.2, -10.0: 0.3, 0.0: 0.1, 10.0: 0.5, 20.0: 1.0, 30.0: 0.4}
+        sh4 = lambda: {"phi": {"eyes_brows": 0.25, "nose": 0.01, "jaw_lower": 0.45, "skin_global": 0.10}, "canvas_residual": 0.0}
+        dec = evaluate_decision_and_xai(
+            session_id="s_ko", artifact_id="a", xai_method="pixel_occlusion_4region",
+            calibration=cal, bucket_scores=scores, side_shapley_fn=sh4, angle_shapley_fn=sh4,
+        )
+        ex = build_korean_explanation(dec)
+        self.assertIn("오얼사", ex["headline"])
+        self.assertIn("턱·하관", ex["angle_text"])
+        self.assertIn("눈·눈썹", ex["side_text"])
+        self.assertEqual(len(dec["xai"]["angle_xai"]["reasons"]), 4)
+        self.assertAlmostEqual(sum(r["share_pct"] for r in dec["xai"]["angle_xai"]["reasons"]), 100.0, delta=0.5)
+
+        # Lighting abstention produces honest Korean abstention message
+        dec_l = evaluate_decision_and_xai(
+            session_id="s_l", artifact_id="a", xai_method="pixel_occlusion_4region",
+            calibration=cal, bucket_scores=scores, lighting_imbalance=0.35,
+        )
+        ex_l = build_korean_explanation(dec_l)
+        self.assertIn("조명", ex_l["headline"])
+        self.assertIn("보류", ex_l["side_text"])
+
+    def test_freesweep_collector_and_server_smoke(self):
+        import urllib.error
+        import urllib.request
+        from src.capture import CaptureFrame, FreeSweepCollector
+        import src.v3_server as srv
+        import http.server
+        import threading
+
+        col = FreeSweepCollector()
+        self.assertFalse(col.can_finish())
+        dummy_img = np.zeros((224, 224, 3), dtype=np.uint8)
+        dummy_lm = _symmetric_landmarks(224.0)
+        for b in (0, -20, 20, -10):
+            col.frames[b] = CaptureFrame(b, float(b), 0.0, 0.0, 50.0, dummy_img, dummy_lm, 0.05, 1)
+        self.assertFalse(col.can_finish())  # only 1 symmetric pair
+        col.frames[10] = CaptureFrame(10, 10.0, 0.0, 0.0, 50.0, dummy_img, dummy_lm, 0.05, 2)
+        self.assertTrue(col.can_finish())   # 0° + 2 symmetric pairs
+
+        # Loopback HTTP smoke test (CSP + token auth + GET /)
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), srv.Handler)
+        server.host = f"127.0.0.1:{server.server_port}"
+        th = threading.Thread(target=server.serve_forever, daemon=True)
+        th.start()
+        try:
+            url = f"http://{server.host}/"
+            with urllib.request.urlopen(url, timeout=5) as resp:
+                body = resp.read().decode("utf-8")
+                self.assertEqual(resp.status, 200)
+                self.assertIn("default-src 'self'", resp.headers.get("Content-Security-Policy", ""))
+                self.assertIn("SelfiePreference V4", body)
+                self.assertNotIn("__TOKEN__", body)
+            # Reject POST without X-App token
+            req = urllib.request.Request(url + "status", method="POST", data=b"")
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(ctx.exception.code, 403)
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

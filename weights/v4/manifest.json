@@ -1,0 +1,83 @@
+{
+  "schema_version": "selfie_bundle_v1",
+  "artifact_id": "selfie_v4_1536_unified_20270102",
+  "eval_eligible": true,
+  "git_sha": "29a6e4bf2535f1452e7421faa7f08cf7498baa78",
+  "weights_sha256": "c7c0e2707c56701dbf2ba6efbf7b9bda270b5dc92e97e741e75a2fcd2a527132",
+  "dinov2_safetensors_sha256": "d73036b56966966d07975d696bde331762f37297e2f095de8cea0040c3aa0841",
+  "scut_prior_sha256": "bf8a15c40311118286b1e76bddde8843aa07ace0e63f67aafeeefce293f0a046",
+  "backbone": {
+    "backbone_id": "facebook/dinov2-base",
+    "revision": "f9e44c814b77203eaa57a6bdbbd535f21ede1415",
+    "pooling": "cls_patch_mean_l2_1536",
+    "image_size": 224,
+    "patch_size": 14,
+    "grid_hw": [
+      16,
+      16
+    ],
+    "num_register_tokens": 0
+  },
+  "preprocess": {
+    "crop_mode": "blazeface_135",
+    "crop_margin": 1.35,
+    "yaw_sign_convention": "negative_left_face_exposed",
+    "sprite_sign_mult": -1,
+    "bucket_centers_deg": [
+      -30,
+      -20,
+      -10,
+      0,
+      10,
+      20,
+      30
+    ],
+    "min_symmetric_pairs": 2,
+    "max_pair_pose_err_deg": 4.0
+  },
+  "regions": {
+    "ids": [
+      "eyes_brows",
+      "nose",
+      "jaw_lower"
+    ],
+    "canvas_id": "skin_global",
+    "min_patch_weight": 0.5
+  },
+  "xai": {
+    "method": "pixel_occlusion_4region",
+    "token_mode": "none",
+    "occlusion_fill": "face_mean_rgb",
+    "algorithm": "loo_4slot"
+  },
+  "calibration": {
+    "sigma_side": 0.1315,
+    "sigma_angle": 0.16251,
+    "sigma_phi": {
+      "eyes_brows": 0.04,
+      "nose": 0.025,
+      "jaw_lower": 0.045,
+      "skin_global": 0.04
+    },
+    "side_abstain_k": 0.5,
+    "angle_band_k": 0.75,
+    "xai_abstain_k": 1.0,
+    "lighting_warn_threshold": 0.2,
+    "gaussian_sigma_deg": 7.5,
+    "yaw_range_deg": [
+      -30.0,
+      30.0
+    ],
+    "front_yaw_deg": 5.0
+  },
+  "geom_feature_names": [
+    "ear_mean",
+    "ear_diff",
+    "eye_width_ratio_diff",
+    "brow_eye_height_asym",
+    "nose_offset_norm",
+    "nose_width_to_eye",
+    "jaw_taper_ratio",
+    "mouth_corner_asym"
+  ]
+}

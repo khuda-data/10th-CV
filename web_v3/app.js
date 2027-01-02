@@ -1,235 +1,426 @@
 'use strict';
-const $=id=>document.getElementById(id);
-const video=document.querySelector('video'),canvas=document.createElement('canvas'),ctx=canvas.getContext('2d');
-const token=document.querySelector('meta[name=session]').content;
-const txt=(id,v)=>{$(id).textContent=v};
-const fmt=t=>t===0?'정면':(t>0?'왼얼사 ':'오얼사 ')+Math.abs(t)+'°';
-const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-let key='',stream=null,active=false,photos={},favorite=null,direction=0,stage='home',busy=false,version=0;
-async function api(path,body='',tab=key,keepalive=false){
- const res=await fetch('/'+path,{method:'POST',headers:{'X-App':token,'X-Tab':tab},body,keepalive});
- const data=await res.json();
- if(!res.ok)throw Error(data.error||'서비스를 다시 실행해 주세요.');
- return data;
+const $ = id => document.getElementById(id);
+const video = document.querySelector('video');
+const canvas = document.createElement('canvas');
+const ctx = canvas.getContext('2d');
+const token = document.querySelector('meta[name=session]').content;
+const txt = (id, v) => { $(id).textContent = v; };
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+// Canonical convention: yaw < 0 => user's left cheek ("왼얼사"), yaw > 0 => user's right cheek ("오얼사")
+const fmtYaw = y => Math.abs(y) <= 1 ? '정면' : (y < 0 ? '왼얼사 ' : '오얼사 ') + Math.abs(Math.round(y)) + '°';
+
+let key = '', stream = null, active = false, stage = 'home', busy = false;
+let buckets = [-30, -20, -10, 0, 10, 20, 30];
+let spriteSignMult = -1;
+let photos = {};
+let sortedBucketKeys = [];
+let previewIndex = 0;
+let recommendedYaw = 0;
+let chosenSat = null;
+
+async function api(path, body = '', tab = key, keepalive = false) {
+  const res = await fetch('/' + path, {
+    method: 'POST',
+    headers: { 'X-App': token, 'X-Tab': tab },
+    body,
+    keepalive,
+  });
+  const data = await res.json();
+  if (!res.ok) throw Error(data.error || '서비스를 다시 실행해 주세요.');
+  return data;
 }
-function show(page){
- stage=page;
- $('retake').hidden=page!=='result';
- document.querySelector('.privacy').hidden=page==='result';
- for(const id of ['home','capture','choose','result','steps'])$(id).hidden=(id==='steps'?'home':id)!==page;
- $('error').hidden=true;window.scrollTo(0,0);
-}
-function stop(){
- if(stream)stream.getTracks().forEach(t=>t.stop());
- stream=null;video.srcObject=null;canvas.width=1;
-}
-function clear(){
- const old=key;key='';version++;active=false;busy=false;stop();
- if(old)api('clear','',old,true).catch(()=>{});
- $('photos').replaceChildren();$('strip').replaceChildren();
- $('zoom').close();
- $('largePhoto').removeAttribute('src');
- $('compare').open=false;
- photos={};favorite=null;setDir(0);$('weight').disabled=false;$('weight').value=30;txt('pct','30%');txt('saved','');
- $('go').hidden=false;$('go').disabled=true;
- $('resultBtn').disabled=false;$('start').disabled=false;$('save').disabled=false;
- txt('resultBtn','추천 결과 보기 →');txt('goal','정면을 바라보세요');txt('motion','카메라 준비 중');
- txt('counter','미리보기');txt('hint','카메라 권한을 허용해 주세요.');txt('actual','');txt('live','');
- for(const cell of $('ticks').children)cell.className='';
- show('home');
-}
-function fail(err){
- clear();
- const msg={NotAllowedError:'브라우저 주소창에서 카메라 사용을 허용해 주세요.',NotFoundError:'연결된 카메라가 없어요.',NotReadableError:'다른 앱에서 카메라를 사용 중인지 확인하세요.'};
- $('error').querySelector('span').textContent=msg[err.name]||err.message||'다시 시작해 주세요.';
- $('error').hidden=false;$('error').scrollIntoView({block:'nearest'});
-}
-document.querySelectorAll('.reset').forEach(el=>el.onclick=clear);
-window.addEventListener('pagehide',clear);
-for(let i=0;i<17;i++)$('ticks').append(document.createElement('i'));
-$('start').onclick=async()=>{
- const id=key=crypto.randomUUID();
- $('start').disabled=true;show('capture');
- try{
-  const camera=await navigator.mediaDevices.getUserMedia({video:{width:{ideal:640},height:{ideal:480},facingMode:'user'},audio:false});
-  if(key!==id){camera.getTracks().forEach(t=>t.stop());return}
-  stream=camera;video.srcObject=stream;await video.play();if(key!==id)return;
-  txt('hint','얼굴 위치를 확인하고 있어요.');
-  await api('start','',id);
-  if(key!==id)return;
-  loop(id);poll(id);
- }catch(e){if(key===id)fail(e)}
-};
-$('go').onclick=()=>{active=true;$('go').hidden=true};
-async function loop(id){
- try{
-  while(id===key && stage==='capture'){
-   if(!stream.active||video.readyState<2)throw Error('카메라 연결을 확인해 주세요.');
-   const scale=Math.min(1,640/Math.max(video.videoWidth,video.videoHeight));
-   const w=canvas.width=Math.round(video.videoWidth*scale),h=canvas.height=Math.round(video.videoHeight*scale);
-   ctx.drawImage(video,0,0,w,h);
-   const image=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
-   if(key!==id)return;
-   const shot=active;
-   const s=await api(shot?'frame':'preview',image,id);
-   if(key!==id)return;
-   if(s.n===17){
-    stop();
-    const grid=await api('photos','',id);
-    if(key!==id)return;
-    photos=grid;
-    makeGrid();show('choose');return;
-   }
-   $('go').disabled=s.yaw===null;
-   txt('actual',s.yaw===null?'얼굴 찾는 중':'현재  '+Math.abs(s.yaw).toFixed(1)+'°');
-   txt('hint',s.hint);
-   if(shot){
-    txt('goal','목표   '+fmt(s.target));txt('counter',(s.n+1)+' / 17 구간    ·    '+s.count+' / 3장');
-    const diff=s.target-s.yaw;
-    txt('motion',s.yaw===null?'얼굴을 보여 주세요':Math.abs(diff)<=2.35?'잠시 유지해요':diff>0?'오른쪽으로 →':'← 왼쪽으로');
-   }else txt('motion','정면을 바라보세요');
-   [...$('ticks').children].forEach((el,i)=>{
-    const t=i*5-40;
-    el.classList.toggle('done',s.done.includes(t));el.classList.toggle('goal',shot&&s.target===t);
-    el.classList.toggle('now',s.yaw!==null&&Math.abs(t-s.yaw)<=2.5);
-   });
-   await wait(42);
+
+function show(page) {
+  stage = page;
+  $('retake').hidden = page !== 'result';
+  document.querySelector('.privacy').hidden = page === 'result';
+  for (const id of ['home', 'capture', 'analyzing', 'result', 'steps']) {
+    $(id).hidden = (id === 'steps' ? 'home' : id) !== page;
   }
- }catch(e){if(key===id)fail(e)}
+  $('error').hidden = true;
+  window.scrollTo(0, 0);
 }
-function progress(s){
- const v=s.loading?'분석 준비 중':s.count<17?'좌우 분석  '+s.count+' / 17':'각도 비교  '+s.scored+' / '+s.extra;
- txt('live',v);txt('progress',s.results?'분석이 끝났어요':v);
- document.querySelector('progress').value=s.results?1:s.count<17 ? .7*s.count/17:.7+.3*s.scored/Math.max(s.extra,1);
+
+function stopCam() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null;
+  video.srcObject = null;
+  canvas.width = 1;
 }
-async function poll(id){
- try{
-  while(id===key&&stage!=='result'&&!busy){
-   const s=await api('status','',id);
-   if(id!==key||busy)return;
-   progress(s);await wait(s.results?4000:650);
-  }
- }catch(e){if(key===id)fail(e)}
+
+function clear() {
+  const old = key;
+  key = ''; active = false; busy = false; stopCam();
+  if (old) api('clear', '', old, true).catch(() => {});
+  $('strip').replaceChildren();
+  $('angleBars').replaceChildren();
+  $('sideBars').replaceChildren();
+  $('curveSvg').replaceChildren();
+  $('zoom').close();
+  $('largePhoto').removeAttribute('src');
+  $('compare').open = false;
+  photos = {}; sortedBucketKeys = []; chosenSat = null;
+  for (const b of $('satBtns').children) b.setAttribute('aria-pressed', 'false');
+  $('fbSend').disabled = true; txt('fbStatus', ''); $('fbYaw').value = '';
+  $('go').hidden = false; $('go').disabled = true;
+  $('finishBtn').hidden = true; $('finishBtn').disabled = true;
+  $('start').disabled = false; $('save').disabled = false;
+  txt('saved', ''); txt('live', ''); txt('actual', '');
+  txt('hint', '카메라 권한을 허용해 주세요.');
+  txt('motion', '카메라 준비 중');
+  txt('counter', '미리보기');
+  $('lightPill').className = 'pill pill-neutral';
+  txt('lightPill', '조명 측정 대기');
+  for (const cell of $('ticks').children) cell.className = '';
+  show('home');
 }
-function makeGrid(){
- const ts=Object.keys(photos).map(Number);
- for(let j=ts.length-1;j>0;j--){let at=Math.floor(Math.random()*(j+1));[ts[at],ts[j]]=[ts[j],ts[at]]}
- $('photos').replaceChildren();
- ts.forEach((t,i)=>{
-  const b=document.createElement('button'),im=new Image();
-  im.src=photos[t];im.alt='후보 '+(i+1);b.append(im);b.setAttribute('aria-pressed','false');
-  b.onclick=()=>{if(busy)return;favorite=favorite===t?null:t;
-   for(const btn of $('photos').children)btn.setAttribute('aria-pressed',String(btn===b&&favorite!==null));
+
+function fail(err) {
+  clear();
+  const msg = {
+    NotAllowedError: '브라우저 주소창에서 카메라 사용을 허용해 주세요.',
+    NotFoundError: '연결된 카메라가 없어요.',
+    NotReadableError: '다른 앱에서 카메라를 사용 중인지 확인하세요.',
   };
-  $('photos').append(b);
- });
-}
-function setDir(d){direction=d;for(const b of $('dirs').children)b.setAttribute('aria-pressed',String(Number(b.dataset.d)===d))}
-for(const b of $('dirs').children)b.onclick=()=>{if(!busy)setDir(Number(b.dataset.d))};
-$('weight').oninput=()=>txt('pct',$('weight').value+'%');
-$('resultBtn').onclick=async()=>{
- const id=key;busy=true;$('resultBtn').disabled=true;$('weight').disabled=true;txt('resultBtn','분석 중…');
- try{
-  let s=await api('preferences',JSON.stringify({favorite,direction,weight:Number($('weight').value)}),id);
-  while(key===id&&!s.results){progress(s);await wait(500);if(key!==id)return;s=await api('status','',id)}
-  if(key===id){render(s);show('result')}
- }catch(e){if(id===key)fail(e)}
- finally{if(id===key){busy=false;$('weight').disabled=false;$('resultBtn').disabled=false;txt('resultBtn','추천 결과 보기 →')}}
-};
-const angles=Array.from({length:17},(_,i)=>5*i-40);
-let recommended=0;
-let previewIndex=0;
-for(let degree=-40;degree<=40;degree+=2){
- const tick=document.createElementNS('http://www.w3.org/2000/svg','line');
- tick.setAttribute('x1',180);
- tick.setAttribute('x2',180);
- tick.setAttribute('y1',10);
- tick.setAttribute('y2',degree===0?68:degree%10===0?22:16);
- tick.setAttribute('transform','rotate('+degree+' 180 250)');
- $('marks').append(tick);
+  $('error').querySelector('span').textContent = msg[err.name] || err.message || '다시 시작해 주세요.';
+  $('error').hidden = false;
 }
 
-function preview(index){
- previewIndex=index;
- const angle=angles[index];
- $('largePhoto').src=photos[angle];
- txt('zoomTitle',fmt(angle)+(angle===recommended?' · 추천':''));
- txt('position',(index+1)+' / '+angles.length);
- $('prevPhoto').disabled=index===0;
- $('nextPhoto').disabled=index===angles.length-1;
- if(!$('zoom').open)$('zoom').showModal();
+document.querySelectorAll('.reset').forEach(el => { el.onclick = clear; });
+window.addEventListener('pagehide', clear);
+
+function buildTicks() {
+  $('ticks').replaceChildren();
+  buckets.forEach(() => $('ticks').append(document.createElement('i')));
 }
-// The six-column sheet starts at -40° and advances in 5° steps.
-function showAngle(angle){
- const index=angles.indexOf(angle);
- const sheet=$('angleSheet');
- const head=$('head');
- const draw=()=>{
-  const width=sheet.naturalWidth/6;
-  const height=sheet.naturalHeight/3;
-  const context=head.getContext('2d');
-  context.clearRect(0,0,head.width,head.height);
-  context.drawImage(sheet,(index%6)*width,Math.floor(index/6)*height,width,height,
-                    0,0,head.width,head.height);
- };
- if(sheet.complete && sheet.naturalWidth)draw();
- else sheet.onload=draw;
- $('pointer').setAttribute('transform','rotate('+angle+' 180 250)');
+buildTicks();
+
+// Dial marks (-30..+30 highlighted inside ±40° arc)
+for (let degree = -40; degree <= 40; degree += 2) {
+  const tick = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+  tick.setAttribute('x1', 180);
+  tick.setAttribute('x2', 180);
+  tick.setAttribute('y1', 10);
+  tick.setAttribute('y2', degree === 0 ? 68 : (degree % 10 === 0 ? 22 : 16));
+  tick.setAttribute('transform', 'rotate(' + degree + ' 180 250)');
+  $('marks').append(tick);
 }
-$('dismiss').onclick=()=>$('zoom').close();
-$('prevPhoto').onclick=()=>preview(previewIndex-1);
-$('nextPhoto').onclick=()=>preview(previewIndex+1);
-$('zoom').onkeydown=event=>{
- if(event.key==='ArrowLeft')$('prevPhoto').click();
- if(event.key==='ArrowRight')$('nextPhoto').click();
+
+$('start').onclick = async () => {
+  const id = key = crypto.randomUUID();
+  $('start').disabled = true;
+  show('capture');
+  try {
+    const camera = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
+      audio: false,
+    });
+    if (key !== id) { camera.getTracks().forEach(t => t.stop()); return; }
+    stream = camera; video.srcObject = stream; await video.play();
+    if (key !== id) return;
+    const init = await api('start', '', id);
+    if (key !== id) return;
+    if (Array.isArray(init.buckets) && init.buckets.length) {
+      buckets = init.buckets.map(Number);
+      buildTicks();
+    }
+    if (init.sprite_sign_mult === 1 || init.sprite_sign_mult === -1) spriteSignMult = init.sprite_sign_mult;
+    loop(id);
+    pollStatus(id);
+  } catch (e) {
+    if (key === id) fail(e);
+  }
 };
 
-const strip=$('strip');
-function updateArrows(){
- $('earlier').disabled=strip.scrollLeft<=1;
- $('later').disabled=strip.scrollLeft+strip.clientWidth>=strip.scrollWidth-1;
-}
-strip.onscroll=updateArrows;
-new ResizeObserver(updateArrows).observe(strip);
-function scrollGallery(direction){
- const step=strip.children[1].offsetLeft-strip.children[0].offsetLeft;
- strip.scrollBy({left:direction*step*Math.max(1,Math.floor(strip.clientWidth/step)),behavior:'smooth'});
-}
-$('earlier').onclick=()=>scrollGallery(-1);
-$('later').onclick=()=>scrollGallery(1);
+$('go').onclick = () => {
+  active = true;
+  $('go').hidden = true;
+  $('finishBtn').hidden = false;
+  txt('goal', '고개를 좌우(±30°)로 천천히 돌려 보세요');
+};
 
-function render(s){
- const result=s.results['A-Q'];
- recommended=result.custom;
+$('finishBtn').onclick = async () => {
+  const id = key;
+  if (!id || busy) return;
+  busy = true;
+  $('finishBtn').disabled = true;
+  stopCam();
+  show('analyzing');
+  try {
+    await api('finish', '', id);
+    await waitForResult(id);
+  } catch (e) {
+    if (key === id) fail(e);
+  } finally {
+    busy = false;
+  }
+};
 
- txt('side',recommended===0?'정면':recommended>0?'왼얼사':'오얼사');
- txt('degrees',recommended===0?'':Math.abs(recommended)+'°');
- showAngle(recommended);
- $('personalNote').hidden=recommended===result.angle;
- strip.replaceChildren();
- angles.forEach((angle,index)=>{
-  const tile=document.createElement('button');
-  const image=new Image();
-  image.src=photos[angle];
-  image.alt='';
-  tile.append(image,fmt(angle));
-  if(angle===recommended)tile.setAttribute('aria-current','true');
-  tile.setAttribute('aria-label',fmt(angle)+(angle===recommended?' 추천':'')+' 사진 확대');
-  tile.onclick=()=>preview(index);
-  strip.append(tile);
- });
- requestAnimationFrame(()=>{
-  const selected=strip.querySelector('[aria-current]');
-  if(!selected)return;
-  strip.scrollLeft=selected.offsetLeft-(strip.clientWidth-selected.offsetWidth)/2;
-  updateArrows();
- });
- txt('saved','');
- $('save').disabled=false;
+function updateLightPill(dl, warn) {
+  const el = $('lightPill');
+  if (dl === null || dl === undefined) {
+    el.className = 'pill pill-neutral';
+    txt('lightPill', '정면(0°)을 잠깐 바라봐 조명을 확인하세요');
+    return;
+  }
+  const absDl = Math.abs(dl).toFixed(2);
+  if (warn) {
+    el.className = 'pill pill-warn';
+    txt('lightPill', '측면 조명 주의 (ΔL=' + absDl + ') · 정면광 권장');
+  } else {
+    el.className = 'pill pill-ok';
+    txt('lightPill', '조명 균일 (ΔL=' + absDl + ')');
+  }
 }
-$('edit').onclick=()=>{show('choose');poll(key)};
-$('save').onclick=async()=>{
- const id=key;$('save').disabled=true;
- try{const d=await api('save','',id);if(id===key)txt('saved','저장 완료  ·  '+d.path)}
- catch(e){if(id===key){txt('saved',e.message);$('save').disabled=false}}
+
+async function loop(id) {
+  try {
+    while (id === key && stage === 'capture') {
+      if (!stream.active || video.readyState < 2) throw Error('카메라 연결을 확인해 주세요.');
+      const scale = Math.min(1, 640 / Math.max(video.videoWidth, video.videoHeight));
+      const w = canvas.width = Math.round(video.videoWidth * scale);
+      const h = canvas.height = Math.round(video.videoHeight * scale);
+      ctx.drawImage(video, 0, 0, w, h);
+      const image = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.90));
+      if (key !== id || stage !== 'capture') return;
+      const s = await api(active ? 'frame' : 'preview', image, id);
+      if (key !== id || stage !== 'capture') return;
+
+      $('go').disabled = s.yaw === null;
+      $('finishBtn').disabled = !s.can_finish;
+      txt('actual', s.yaw === null ? '얼굴 찾는 중' : fmtYaw(s.yaw));
+      txt('hint', s.hint);
+      txt('counter', s.count + ' / ' + s.total + ' 구간 완료');
+      txt('motion', active ? (s.complete ? '분석 준비 완료!' : '천천히 좌우로 회전하세요') : '정면을 바라보세요');
+      updateLightPill(s.lighting_imbalance, s.lighting_warning);
+
+      [...$('ticks').children].forEach((el, i) => {
+        const b = buckets[i];
+        el.classList.toggle('done', s.done.includes(b));
+        el.classList.toggle('now', s.yaw !== null && Math.abs(b - s.yaw) <= 4.5);
+      });
+
+      if (s.complete && active) {
+        stopCam();
+        show('analyzing');
+        await waitForResult(id);
+        return;
+      }
+      await wait(60);
+    }
+  } catch (e) {
+    if (key === id) fail(e);
+  }
+}
+
+async function pollStatus(id) {
+  try {
+    while (id === key && stage === 'capture') {
+      const s = await api('status', '', id);
+      if (id !== key || stage !== 'capture') return;
+      txt('live', s.loading ? 'AI 모델 불러오는 중…' : '실시간 분석 ' + s.scored + ' / ' + s.total);
+      await wait(700);
+    }
+  } catch (e) {
+    if (key === id && stage === 'capture') txt('live', e.message);
+  }
+}
+
+async function waitForResult(id) {
+  while (id === key && stage === 'analyzing') {
+    const s = await api('status', '', id);
+    if (id !== key) return;
+    txt('anProgress', s.loading ? 'AI 모델 불러오는 중…' : (s.analyzing ? '4개 부위 근거 계산 중…' : '프레임 점수 계산 ' + s.scored + ' / ' + s.total));
+    $('anBar').value = s.result ? 1 : (s.analyzing ? 0.85 : 0.75 * s.scored / Math.max(1, s.total));
+    if (s.result) {
+      photos = await api('photos', '', id);
+      if (id !== key) return;
+      render(s.result);
+      show('result');
+      return;
+    }
+    await wait(350);
+  }
+}
+
+function showAngle(yaw) {
+  const idx = Math.max(0, Math.min(16, Math.floor((spriteSignMult * yaw + 40) / 5 + 0.5)));
+  const sheet = $('angleSheet');
+  const head = $('head');
+  const draw = () => {
+    const width = sheet.naturalWidth / 6;
+    const height = sheet.naturalHeight / 3;
+    const context = head.getContext('2d');
+    context.clearRect(0, 0, head.width, head.height);
+    context.drawImage(sheet, (idx % 6) * width, Math.floor(idx / 6) * height, width, height, 0, 0, head.width, head.height);
+  };
+  if (sheet.complete && sheet.naturalWidth) draw();
+  else sheet.onload = draw;
+  $('pointer').setAttribute('transform', 'rotate(' + Math.max(-40, Math.min(40, spriteSignMult * yaw)) + ' 180 250)');
+}
+
+function renderBars(containerId, xaiBlock) {
+  const box = $(containerId);
+  box.replaceChildren();
+  const reasons = (xaiBlock && Array.isArray(xaiBlock.reasons)) ? xaiBlock.reasons : [];
+  if (!reasons.length || xaiBlock.abstained) return;
+  const maxShare = Math.max(1, ...reasons.map(r => Number(r.share_pct || 0)));
+  reasons.slice().sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta)).forEach(r => {
+    const row = document.createElement('div');
+    row.className = 'xai-bar-row' + (r.active ? ' is-active' : '');
+    const lbl = document.createElement('span');
+    lbl.className = 'xai-bar-label';
+    lbl.textContent = r.label_ko || r.region_id;
+    const track = document.createElement('div');
+    track.className = 'xai-bar-track';
+    const fill = document.createElement('div');
+    fill.className = 'xai-bar-fill';
+    fill.style.width = Math.max(2, (Number(r.share_pct || 0) / maxShare) * 100) + '%';
+    track.append(fill);
+    const val = document.createElement('span');
+    val.className = 'xai-bar-val';
+    val.textContent = Number(r.share_pct || 0).toFixed(0) + '%';
+    row.append(lbl, track, val);
+    box.append(row);
+  });
+}
+
+function renderCurve(curve, optYaw) {
+  const svg = $('curveSvg');
+  svg.replaceChildren();
+  if (!Array.isArray(curve) || curve.length < 2) return;
+  const W = 600, H = 180, padL = 42, padR = 24, padT = 18, padB = 34;
+  const xs = curve.map(p => Number(p.yaw_deg));
+  const ys = curve.map(p => Number(p.score));
+  const xmin = Math.min(...xs), xmax = Math.max(...xs);
+  const ymin = Math.min(...ys), ymax = Math.max(...ys);
+  const sx = x => padL + ((x - xmin) / Math.max(1e-6, xmax - xmin)) * (W - padL - padR);
+  const sy = y => H - padB - ((y - ymin) / Math.max(1e-6, ymax - ymin)) * (H - padT - padB);
+
+  const ns = 'http://www.w3.org/2000/svg';
+  const el = (tag, attrs) => {
+    const node = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    return node;
+  };
+  svg.append(el('line', { x1: sx(0), x2: sx(0), y1: padT, y2: H - padB, stroke: '#c7d6d1', 'stroke-dasharray': '4 4' }));
+  const d = curve.map((p, i) => (i === 0 ? 'M' : 'L') + sx(p.yaw_deg).toFixed(1) + ' ' + sy(p.score).toFixed(1)).join(' ');
+  svg.append(el('path', { d, fill: 'none', stroke: '#1d6f63', 'stroke-width': 3, 'stroke-linecap': 'round' }));
+  if (optYaw !== null && optYaw !== undefined) {
+    const best = curve.reduce((a, b) => Math.abs(b.yaw_deg - optYaw) < Math.abs(a.yaw_deg - optYaw) ? b : a);
+    svg.append(el('circle', { cx: sx(best.yaw_deg), cy: sy(best.score), r: 6, fill: '#f66140', stroke: '#fff', 'stroke-width': 2 }));
+  }
+  [xmin, 0, xmax].forEach(xv => {
+    if (xv < xmin - 1e-6 || xv > xmax + 1e-6) return;
+    const t = el('text', { x: sx(xv), y: H - 10, 'text-anchor': 'middle', fill: '#4f6d66', 'font-size': 12 });
+    t.textContent = fmtYaw(xv);
+    svg.append(t);
+  });
+}
+
+function render(r) {
+  if (r.sprite_sign_mult === 1 || r.sprite_sign_mult === -1) spriteSignMult = r.sprite_sign_mult;
+  recommendedYaw = r.optimal_yaw_deg !== null && r.optimal_yaw_deg !== undefined ? Number(r.optimal_yaw_deg) : 0;
+  const ex = r.explanation || {};
+
+  txt('headline', ex.headline || fmtYaw(recommendedYaw));
+  const sideMap = {
+    left: '왼얼사 우세',
+    right: '오얼사 우세',
+    symmetric_within_noise: '좌우 균형',
+    abstained: '판정 보류',
+  };
+  txt('sideBadge', sideMap[r.better_side] || r.better_side);
+  $('lightResultBadge').hidden = !r.lighting_warning;
+
+  if (Array.isArray(r.recommended_bands) && r.recommended_bands.length) {
+    const bandTxt = r.recommended_bands.map(([lo, hi]) => fmtYaw(lo) + '~' + fmtYaw(hi)).join(' / ');
+    txt('bandBadge', '추천 대역: ' + bandTxt);
+    $('bandBadge').hidden = false;
+  } else {
+    $('bandBadge').hidden = true;
+  }
+
+  showAngle(recommendedYaw);
+  txt('angleExplain', ex.angle_text || '');
+  txt('sideExplain', ex.side_text || '');
+  renderBars('angleBars', r.xai && r.xai.angle_xai);
+  renderBars('sideBars', r.xai && r.xai.side_xai);
+  renderCurve(r.yaw_curve, recommendedYaw);
+
+  sortedBucketKeys = Object.keys(photos).map(Number).sort((a, b) => a - b);
+  $('strip').replaceChildren();
+  const fbYaw = $('fbYaw');
+  fbYaw.replaceChildren();
+  const emptyOpt = document.createElement('option'); emptyOpt.value = ''; emptyOpt.textContent = '직접 고른 각도 (선택)'; fbYaw.append(emptyOpt);
+
+  sortedBucketKeys.forEach((b, idx) => {
+    const tile = document.createElement('button');
+    const im = new Image(); im.src = photos[String(b)]; im.alt = '';
+    tile.append(im, fmtYaw(b));
+    if (Math.abs(b - recommendedYaw) <= 5) tile.setAttribute('aria-current', 'true');
+    tile.onclick = () => openZoom(idx);
+    $('strip').append(tile);
+
+    const opt = document.createElement('option');
+    opt.value = String(b);
+    opt.textContent = fmtYaw(b);
+    fbYaw.append(opt);
+  });
+  txt('saved', ''); $('save').disabled = false;
+}
+
+function openZoom(idx) {
+  previewIndex = idx;
+  const b = sortedBucketKeys[idx];
+  $('largePhoto').src = photos[String(b)];
+  txt('zoomTitle', fmtYaw(b));
+  txt('position', (idx + 1) + ' / ' + sortedBucketKeys.length);
+  $('prevPhoto').disabled = idx === 0;
+  $('nextPhoto').disabled = idx === sortedBucketKeys.length - 1;
+  if (!$('zoom').open) $('zoom').showModal();
+}
+$('dismiss').onclick = () => $('zoom').close();
+$('prevPhoto').onclick = () => openZoom(previewIndex - 1);
+$('nextPhoto').onclick = () => openZoom(previewIndex + 1);
+
+const strip = $('strip');
+function updateArrows() {
+  $('earlier').disabled = strip.scrollLeft <= 1;
+  $('later').disabled = strip.scrollLeft + strip.clientWidth >= strip.scrollWidth - 1;
+}
+strip.onscroll = updateArrows;
+$('earlier').onclick = () => strip.scrollBy({ left: -240, behavior: 'smooth' });
+$('later').onclick = () => strip.scrollBy({ left: 240, behavior: 'smooth' });
+
+for (const b of $('satBtns').children) {
+  b.onclick = () => {
+    chosenSat = Number(b.dataset.s);
+    for (const btn of $('satBtns').children) btn.setAttribute('aria-pressed', String(btn === b));
+    $('fbSend').disabled = false;
+  };
+}
+$('fbSend').onclick = async () => {
+  const id = key;
+  $('fbSend').disabled = true;
+  try {
+    await api('feedback', JSON.stringify({
+      user_satisfaction_1to5: chosenSat,
+      user_selected_yaw_deg: $('fbYaw').value === '' ? null : Number($('fbYaw').value),
+    }), id);
+    if (id === key) txt('fbStatus', '고마워요! 익명 수치만 기록했어요.');
+  } catch (e) {
+    if (id === key) { txt('fbStatus', e.message); $('fbSend').disabled = false; }
+  }
+};
+
+$('save').onclick = async () => {
+  const id = key; $('save').disabled = true;
+  try {
+    const d = await api('save', '', id);
+    if (id === key) txt('saved', '저장 완료 · ' + d.path);
+  } catch (e) {
+    if (id === key) { txt('saved', e.message); $('save').disabled = false; }
+  }
 };

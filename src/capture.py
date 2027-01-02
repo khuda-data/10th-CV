@@ -1,165 +1,237 @@
-"""SelfiePreference preprocessing. Input arrays are RGB."""
-from pathlib import Path
+"""SelfiePreference v4 capture & free-sweep collector (canonical yaw < 0 = left cheek)."""
+from __future__ import annotations
+
 from dataclasses import dataclass
-import math
-import time
-try:
-    from src.recommendation import ORDER
-except ImportError:
-    from recommendation import ORDER
+from pathlib import Path
 from zipfile import ZipFile
+
 import cv2
 import mediapipe as mp
 import numpy as np
 
-TASK = Path(__file__).resolve().parents[1] / 'data' / 'face_landmarker.task'
+try:
+    from core.crop import compute_cheek_lighting, crop_square_with_padding, project_landmarks_to_crop
+    from core.pose import check_yaw_sign_anatomical, rotation_matrix_to_canonical_ypr
+except ImportError:  # pragma: no cover
+    from ..core.crop import compute_cheek_lighting, crop_square_with_padding, project_landmarks_to_crop
+    from ..core.pose import check_yaw_sign_anatomical, rotation_matrix_to_canonical_ypr
+
+TASK = Path(__file__).resolve().parents[1] / "data" / "face_landmarker.task"
 vision = mp.tasks.vision
 
+SWEEP_BUCKETS: tuple[int, ...] = (-30, -20, -10, 0, 10, 20, 30)
+BUCKET_TOL_DEG = 4.5
+MIN_SYMMETRIC_PAIRS = 2
+FRONT_YAW_DEG = 5.0
+
+
 def create_models():
+    """Load MediaPipe BlazeFace detector & FaceLandmarker strictly from asset buffer."""
     with ZipFile(TASK) as bundle:
-        weights = bundle.read('face_detector.tflite')
-    face = vision.FaceDetector.create_from_options(vision.FaceDetectorOptions(
-        base_options=mp.tasks.BaseOptions(model_asset_buffer=weights),
-        min_detection_confidence=0.5))
-    pose = vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
-        base_options=mp.tasks.BaseOptions(model_asset_buffer=TASK.read_bytes()),
-        output_facial_transformation_matrixes=True))
+        weights = bundle.read("face_detector.tflite")
+    face = vision.FaceDetector.create_from_options(
+        vision.FaceDetectorOptions(
+            base_options=mp.tasks.BaseOptions(model_asset_buffer=weights),
+            min_detection_confidence=0.5,
+        )
+    )
+    pose = vision.FaceLandmarker.create_from_options(
+        vision.FaceLandmarkerOptions(
+            base_options=mp.tasks.BaseOptions(model_asset_buffer=TASK.read_bytes()),
+            output_facial_transformation_matrixes=True,
+        )
+    )
     return face, pose
 
-def image(rgb):
+
+def _mp_image(rgb: np.ndarray):
     return mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb))
 
-def crop_face(face, rgb):
-    boxes = [d.bounding_box for d in face.detect(image(rgb)).detections]
+
+def crop_face_with_meta(face, rgb: np.ndarray):
+    """Fail-closed blazeface_135 crop returning (crop_rgb_224, crop_meta) or None."""
+    boxes = [d.bounding_box for d in face.detect(_mp_image(rgb)).detections]
     if not boxes:
         return None
-    b = max(boxes, key=lambda r: r.width*r.height)
-    n = max(1, round(1.35*max(b.width,b.height)))
-    x = round(b.origin_x + (b.width-n)/2)
-    y = round(b.origin_y + (b.height-n)/2)
-    h,w = rgb.shape[:2]
-    tile = np.zeros((n,n,3), dtype=rgb.dtype)
-    left, top = max(x,0), max(y,0)
-    right, bottom = min(x+n,w), min(y+n,h)
-    if right<=left or bottom<=top:
+    b = max(boxes, key=lambda r: r.width * r.height)
+    try:
+        return crop_square_with_padding(
+            rgb, (b.origin_x, b.origin_y, b.width, b.height), margin=1.35, out_size=224
+        )
+    except ValueError:
         return None
-    tile[top-y:bottom-y,left-x:right-x] = rgb[top:bottom,left:right]
-    method = cv2.INTER_AREA if n>224 else cv2.INTER_LINEAR
-    return cv2.resize(tile,(224,224),interpolation=method)
 
-def inspect(mesh,rgb,*,landmarks=None):
-    h,w=rgb.shape[:2]
-    scale=min(1,640/max(h,w))
-    res=mesh.detect(image(cv2.resize(rgb,None,fx=scale,fy=scale)))
-    if not res.face_landmarks:return None,'얼굴을 화면 중앙에 맞춰 주세요'
-    rot=res.facial_transformation_matrixes[0]
-    yaw=float(np.degrees(np.arcsin(np.clip(rot[2,0],-1,1))))
-    pitch=np.degrees(np.arctan2(rot[2,1],rot[2,2]))
-    roll=np.degrees(np.arctan2(rot[1,0],rot[0,0]))
-    p=np.array([(v.x*w,v.y*h) for v in res.face_landmarks[0]])
-    if landmarks is not None:landmarks.append(p)
-    dist=lambda a,b:np.linalg.norm(p[a]-p[b])
-    lo=p.min(0).astype(int);hi=p.max(0).astype(int)
-    if min(lo)<1 or hi[0]>=w or hi[1]>=h:return yaw,'얼굴 전체가 보이게 해 주세요'
-    if hi[1]-lo[1]<max(80,h*.24):return yaw,'조금 더 가까이 와 주세요'
-    if abs(roll)>13 or abs(pitch)>19:return yaw,'고개를 세우고 카메라를 눈높이에 맞춰 주세요'
-    if min(dist(159,145)/max(1,dist(33,133)),dist(386,374)/max(1,dist(362,263)))<.115:
-        return yaw,'눈을 자연스럽게 떠 주세요'
-    gray=cv2.cvtColor(rgb[lo[1]:hi[1],lo[0]:hi[0]],cv2.COLOR_RGB2GRAY)
-    tile=cv2.resize(gray,(128,128),interpolation=cv2.INTER_AREA)
-    center=tile[32:96,22:106]
-    if center.mean()<42 or center.mean()>231:return yaw,'얼굴에 비치는 빛의 밝기를 조절해 주세요'
-    if abs(center[:,:42].mean()-center[:,42:].mean())>62:return yaw,'얼굴 양쪽에 고르게 빛을 비춰 주세요'
-    sharp=cv2.Laplacian(tile,cv2.CV_32F).var()
-    if sharp<12:return yaw,'잠시 멈춰서 초점을 맞춰 주세요'
-    return yaw,float(sharp)
 
-COUNT=3
-TOTAL=len(ORDER)*COUNT
+def crop_face(face, rgb: np.ndarray):
+    res = crop_face_with_meta(face, rgb)
+    return None if res is None else res[0]
+
 
 @dataclass
-class Shot:
-    yaw: float
-    image: np.ndarray
+class CaptureFrame:
+    bucket_deg: int
+    yaw_deg: float
+    pitch_deg: float
+    roll_deg: float
     sharp: float
-    timestamp: float
+    crop_rgb: np.ndarray
+    lm_crop_px: np.ndarray
+    delta_l_cheek: float
+    frame_id: int
 
-def representative(target,group):
-    return min(range(len(group)),key=lambda j:abs(group[j].yaw-target)-min(group[j].sharp,300)/300)
 
-class Burst:
-    def __init__(self):
-        self.groups={}
-        self.pending=[]
-    def step(self,detector,rgb,yaw,quality):
-        target=ORDER[len(self.groups)]
-        if isinstance(quality,str) or yaw is None or abs(yaw-target)>2.35:
-            if isinstance(quality,str):return quality
-            return '오른쪽으로 조금 더 →' if yaw<target else '← 왼쪽으로 조금 더'
-        now=time.monotonic()
-        if self.pending and now-self.pending[-1].timestamp<.25:
-            return '잠시 그대로 계세요'
-        tile=crop_face(detector,rgb)
-        if tile is None:return '얼굴을 화면 중앙에 맞춰 주세요'
-        if any(np.array_equal(tile,f.image) for f in self.pending):
-            return '같은 프레임이에요. 카메라를 확인하세요'
-        self.pending.append(Shot(yaw,tile,quality,now))
-        if len(self.pending)==COUNT:
-            self.groups[target]=self.pending
-            self.pending=[]
-            return '촬영 완료'
-        return '좋아요. 초록색이 될 때까지 유지하세요'
+def inspect_frame(mesh, rgb: np.ndarray, *, lighting_threshold: float = 0.20) -> dict:
+    """Measure canonical pose, quality gates, landmarks, and frontal ΔL_cheek."""
+    h, w = rgb.shape[:2]
+    scale = min(1.0, 640.0 / max(h, w))
+    small = cv2.resize(rgb, None, fx=scale, fy=scale) if scale < 1.0 else rgb
+    res = mesh.detect(_mp_image(small))
+    if not res.face_landmarks or not res.facial_transformation_matrixes:
+        return {"ok": False, "yaw": None, "pitch": None, "roll": None, "hint": "얼굴을 화면 중앙에 맞춰 주세요", "yaw_sign_ok": True}
 
-def aligned(rgb,points):
-    # Same geometry and edge policy as khuda_cv.crop.align_crop.
-    p=points[:468,:2].astype(float)
-    eye=p[[263,362,386,374]].mean(0)-p[[33,133,159,145]].mean(0)
-    angle=math.degrees(math.atan2(eye[1],eye[0]))
-    h=np.ptp(p[:,1])/max(.5,math.cos(math.radians(angle)))
-    width=1.6*max(h,np.ptp(p[:,0]))
-    center=p.mean(0)
-    M=cv2.getRotationMatrix2D(tuple(center),angle,224/width)
-    M[0,2]+=112-center[0]
-    M[1,2]+=112-center[1]
-    tile=cv2.warpAffine(rgb,M,(224,224),flags=cv2.INTER_AREA,borderMode=cv2.BORDER_REPLICATE)
-    # Measure the fraction of the team crop sampling outside the original frame.
-    A=cv2.invertAffineTransform(M)
-    y,x=np.ogrid[:224,:224]
-    u,v=[a*x+b*y+c for a,b,c in A]
-    edge=((u<0)|(u>rgb.shape[1]-1)|(v<0)|(v>rgb.shape[0]-1)).mean()
-    return tile,float(edge)
+    rot = np.asarray(res.facial_transformation_matrixes[0], dtype=np.float64)
+    yaw, pitch, roll = rotation_matrix_to_canonical_ypr(rot)
+    pts = np.array([(v.x * w, v.y * h) for v in res.face_landmarks[0]], dtype=np.float32)
+    yaw_sign_ok = check_yaw_sign_anatomical(yaw, pts)
 
-@dataclass
-class Pair:
-    yaw:float
-    image:np.ndarray
-    sharp:float
-    timestamp:float
-    team:np.ndarray
-    edge:float
-    frame_id:int
-    size:str
+    dist = lambda a, b: float(np.linalg.norm(pts[a] - pts[b]))
+    lo = pts.min(axis=0).astype(int)
+    hi = pts.max(axis=0).astype(int)
 
-class PairedBurst(Burst):
-    def __init__(self):
-        super().__init__()
-        self.frame_id=0
-    def measure(self,mesh,frame):
-        self.frame_id+=1
-        self.points=[]
-        return inspect(mesh,frame,landmarks=self.points)
-    def step(self,detector,rgb,yaw,quality):
-        target=len(self.groups)
-        b=len(self.pending)
-        hint=super().step(detector,rgb,yaw,quality)
+    delta_l = None
+    light_warn = False
+    if abs(yaw) <= FRONT_YAW_DEG:
+        l_info = compute_cheek_lighting(rgb, pts, threshold=lighting_threshold)
+        delta_l = float(l_info["delta_l_cheek"])
+        light_warn = bool(l_info["lighting_warning"])
 
-        group=self.groups.get(ORDER[target],self.pending)
-        if len(group)>b:
-            f=group[b]
-            tile,edge=aligned(rgb,self.points[0])
-            group[b]=Pair(f.yaw,f.image,f.sharp,f.timestamp,tile,edge,self.frame_id,
-                          f'{rgb.shape[1]}x{rgb.shape[0]}')
-        return hint
+    if not yaw_sign_ok:
+        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "hint": "카메라 반전 설정을 확인해 주세요", "yaw_sign_ok": False, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
+    if int(lo.min()) < 1 or int(hi[0]) >= w or int(hi[1]) >= h:
+        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "hint": "얼굴 전체가 화면에 보이게 해 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
+    if int(hi[1] - lo[1]) < max(80, int(h * 0.24)):
+        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "hint": "카메라에 조금 더 가까이 와 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
+    if abs(roll) > 13.0 or abs(pitch) > 19.0:
+        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "hint": "고개를 세우고 카메라를 눈높이에 맞춰 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
+    ear_min = min(
+        dist(159, 145) / max(1.0, dist(33, 133)),
+        dist(386, 374) / max(1.0, dist(362, 263)),
+    )
+    if ear_min < 0.115:
+        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "hint": "눈을 자연스럽게 떠 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
 
-def chosen(groups,t):
-    return groups[t][representative(t,groups[t])]
+    gray = cv2.cvtColor(rgb[lo[1] : hi[1], lo[0] : hi[0]], cv2.COLOR_RGB2GRAY)
+    tile = cv2.resize(gray, (128, 128), interpolation=cv2.INTER_AREA)
+    center = tile[32:96, 22:106]
+    if float(center.mean()) < 42.0 or float(center.mean()) > 231.0:
+        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "hint": "얼굴에 비치는 빛의 밝기를 조절해 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
+    sharp = float(cv2.Laplacian(tile, cv2.CV_32F).var())
+    if sharp < 12.0:
+        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "hint": "잠시 천천히 움직여 초점을 맞춰 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
+
+    return {
+        "ok": True,
+        "yaw": yaw,
+        "pitch": pitch,
+        "roll": roll,
+        "sharp": sharp,
+        "pts": pts,
+        "delta_l_cheek": delta_l,
+        "lighting_warning": light_warn,
+        "yaw_sign_ok": True,
+        "hint": "조명이 한쪽으로 쏠렸어요. 정면 빛을 맞춰 주세요" if light_warn else "좋아요! 고개를 좌우로 천천히 돌려 보세요",
+    }
+
+
+def _frame_quality_key(yaw_deg: float, bucket_deg: int, sharp: float) -> float:
+    return abs(float(yaw_deg) - float(bucket_deg)) - min(float(sharp), 300.0) / 300.0
+
+
+class FreeSweepCollector:
+    """Order-independent ±30° 7-bucket collector keeping the sharpest, closest frame per bucket."""
+
+    def __init__(
+        self,
+        buckets: tuple[int, ...] = SWEEP_BUCKETS,
+        *,
+        tol_deg: float = BUCKET_TOL_DEG,
+        min_symmetric_pairs: int = MIN_SYMMETRIC_PAIRS,
+        lighting_threshold: float = 0.20,
+    ) -> None:
+        self.buckets = tuple(int(b) for b in buckets)
+        self.tol_deg = float(tol_deg)
+        self.min_symmetric_pairs = int(min_symmetric_pairs)
+        self.lighting_threshold = float(lighting_threshold)
+        self.frames: dict[int, CaptureFrame] = {}
+        self.front_lighting_samples: list[float] = []
+        self.yaw_sign_mismatch = False
+        self.frame_id = 0
+
+    def lighting_summary(self) -> tuple[float | None, bool]:
+        if not self.front_lighting_samples:
+            return None, False
+        med = float(np.median(self.front_lighting_samples[-7:]))
+        return round(med, 4), bool(abs(med) > self.lighting_threshold)
+
+    def can_finish(self) -> bool:
+        if 0 not in self.frames:
+            return False
+        pos_buckets = [b for b in self.buckets if b > 0]
+        n_pairs = sum(1 for b in pos_buckets if (b in self.frames and -b in self.frames))
+        return n_pairs >= self.min_symmetric_pairs
+
+    def is_complete(self) -> bool:
+        return all(b in self.frames for b in self.buckets)
+
+    def step(self, detector, mesh, rgb: np.ndarray, active: bool) -> dict:
+        self.frame_id += 1
+        info = inspect_frame(mesh, rgb, lighting_threshold=self.lighting_threshold)
+        if not info["yaw_sign_ok"]:
+            self.yaw_sign_mismatch = True
+
+        dl = info.get("delta_l_cheek")
+        if dl is not None:
+            self.front_lighting_samples.append(float(dl))
+
+        updated_bucket = None
+        if active and info["ok"]:
+            yaw = float(info["yaw"])
+            best_b = min(self.buckets, key=lambda b: abs(yaw - float(b)))
+            if abs(yaw - float(best_b)) <= self.tol_deg:
+                new_key = _frame_quality_key(yaw, best_b, float(info["sharp"]))
+                prev = self.frames.get(best_b)
+                if prev is None or new_key < _frame_quality_key(prev.yaw_deg, best_b, prev.sharp):
+                    res = crop_face_with_meta(detector, rgb)
+                    if res is not None:
+                        crop_rgb, meta = res
+                        lm_crop = project_landmarks_to_crop(info["pts"], meta, out_size=224)
+                        dl_val = float(dl) if dl is not None else float(self.front_lighting_samples[-1]) if self.front_lighting_samples else 0.0
+                        self.frames[best_b] = CaptureFrame(
+                            bucket_deg=best_b,
+                            yaw_deg=yaw,
+                            pitch_deg=float(info["pitch"]),
+                            roll_deg=float(info["roll"]),
+                            sharp=float(info["sharp"]),
+                            crop_rgb=crop_rgb,
+                            lm_crop_px=lm_crop,
+                            delta_l_cheek=dl_val,
+                            frame_id=self.frame_id,
+                        )
+                        updated_bucket = best_b
+
+        med_dl, warn_dl = self.lighting_summary()
+        return {
+            "yaw": None if info["yaw"] is None else round(float(info["yaw"]), 2),
+            "pitch": None if info["pitch"] is None else round(float(info["pitch"]), 2),
+            "roll": None if info["roll"] is None else round(float(info["roll"]), 2),
+            "hint": info["hint"],
+            "done": sorted(self.frames.keys()),
+            "updated": updated_bucket,
+            "count": len(self.frames),
+            "total": len(self.buckets),
+            "can_finish": self.can_finish(),
+            "complete": self.is_complete(),
+            "lighting_imbalance": med_dl,
+            "lighting_warning": warn_dl,
+            "yaw_sign_ok": not self.yaw_sign_mismatch,
+        }

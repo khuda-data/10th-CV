@@ -1,4 +1,4 @@
-"""Unified flip-symmetrized scorer S_sym, Layer-0 token drop/mask DINOv2, and 4-slot occlusion."""
+"""Unified flip-symmetrized scorer S_sym, DINOv2 (768D / 1536D), and 4-slot pixel occlusion."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 
 try:
+    from core.artifact import VALID_POOLINGS
     from core.geometry import (
         GEOM_FEATURE_NAMES,
         flip_geom_features,
@@ -23,6 +24,7 @@ try:
         rasterize_region_pixel_masks,
     )
 except ImportError:  # pragma: no cover
+    from artifact import VALID_POOLINGS
     from geometry import (
         GEOM_FEATURE_NAMES,
         flip_geom_features,
@@ -96,7 +98,7 @@ def occlude_pixels(
 
 
 class UnifiedScorer:
-    """Single-backbone unified scorer supporting S_sym and exact Layer-0 region masking."""
+    """Single-backbone unified scorer supporting S_sym (768D or 1536D) and optional masking."""
 
     def __init__(
         self,
@@ -109,6 +111,11 @@ class UnifiedScorer:
                 f"manifest geom_feature_names mismatch: expected {GEOM_FEATURE_NAMES}, "
                 f"got {tuple(manifest.get('geom_feature_names', ()))}"
             )
+        pooling = manifest["backbone"]["pooling"]
+        if pooling not in VALID_POOLINGS:
+            raise ValueError(f"Unsupported pooling: {pooling}")
+        self.pooling = pooling
+        self.feat_dim = VALID_POOLINGS[pooling]
         self.manifest = manifest
         self.weights = weights
         self.backbone_fn = backbone_fn
@@ -117,9 +124,35 @@ class UnifiedScorer:
 
     def _extract_feat(self, crop_rgb: np.ndarray, keep_mask: np.ndarray | None) -> np.ndarray:
         feat = np.asarray(self.backbone_fn(crop_rgb, keep_mask), dtype=np.float32)
-        if feat.shape != (768,):
-            raise ValueError(f"Backbone must return (768,) float32 patch_mean, got {feat.shape}")
+        if feat.shape != (self.feat_dim,):
+            raise ValueError(
+                f"Backbone must return ({self.feat_dim},) float32 for pooling='{self.pooling}', got {feat.shape}"
+            )
         return feat
+
+    def score_from_feat(
+        self,
+        feat: np.ndarray,
+        yaw_deg: float,
+        geom_feats: dict[str, float],
+        *,
+        sweep_scut_mean: float = 0.0,
+        dropped_regions: tuple[str, ...] | set[str] = (),
+        geom_baseline: dict[str, float] | None = None,
+    ) -> float:
+        f = np.asarray(feat, dtype=np.float32)
+        proj = f @ self.weights["P"]  # (k,)
+        scut_centered = float(f @ self.weights["scut_w"] + self.weights["scut_b"]) - float(sweep_scut_mean)
+        spline = angle_spline_basis(yaw_deg, max_yaw=self.max_yaw)
+        masked_geom = mask_geom_features(geom_feats, dropped_regions, baseline=geom_baseline)
+        geom_vec = geom_dict_to_vector(masked_geom)
+        x = np.concatenate(
+            [proj, np.array([scut_centered], dtype=np.float32), spline, geom_vec],
+            axis=0,
+        )
+        std = np.maximum(self.weights["scaler_std"], 1e-6)
+        z = (x - self.weights["scaler_mean"]) / std
+        return float(z @ self.weights["head_w"] + self.weights["head_b"])
 
     def scut_score(self, crop_rgb: np.ndarray, keep_mask: np.ndarray | None = None) -> float:
         feat = self._extract_feat(crop_rgb, keep_mask)
@@ -138,19 +171,14 @@ class UnifiedScorer:
     ) -> float:
         keep_mask = kept_patch_mask(discrete_masks, dropped_regions) if dropped_regions else None
         feat = self._extract_feat(crop_rgb, keep_mask)
-        proj = feat @ self.weights["P"]  # (k,)
-        scut_centered = float(feat @ self.weights["scut_w"] + self.weights["scut_b"]) - float(sweep_scut_mean)
-        spline = angle_spline_basis(yaw_deg, max_yaw=self.max_yaw)
-        masked_geom = mask_geom_features(geom_feats, dropped_regions, baseline=geom_baseline)
-        geom_vec = geom_dict_to_vector(masked_geom)
-
-        x = np.concatenate(
-            [proj, np.array([scut_centered], dtype=np.float32), spline, geom_vec],
-            axis=0,
+        return self.score_from_feat(
+            feat,
+            yaw_deg,
+            geom_feats,
+            sweep_scut_mean=sweep_scut_mean,
+            dropped_regions=dropped_regions,
+            geom_baseline=geom_baseline,
         )
-        std = np.maximum(self.weights["scaler_std"], 1e-6)
-        z = (x - self.weights["scaler_mean"]) / std
-        return float(z @ self.weights["head_w"] + self.weights["head_b"])
 
     def score_sym(
         self,
@@ -188,32 +216,84 @@ class UnifiedScorer:
         return 0.5 * (s_orig + s_flip)
 
 
-class FrozenDinov2PatchBackbone:
-    """Lazy-import frozen DINOv2-base wrapper supporting Layer-0 token drop or [MASK] replacement."""
+def _select_device_with_parity(torch_mod: Any, model_cls: Any, model_dir: str | Path) -> str:
+    """Use Apple Silicon MPS float32 only if CPU parity max abs err < 1e-4; else CPU 4 threads."""
+    if hasattr(torch_mod.backends, "mps") and torch_mod.backends.mps.is_available():
+        try:
+            probe = torch_mod.zeros((1, 3, 224, 224), dtype=torch_mod.float32)
+            m_cpu = model_cls.from_pretrained(str(model_dir), local_files_only=True).to("cpu").eval()
+            with torch_mod.inference_mode():
+                o_cpu = m_cpu(pixel_values=probe).last_hidden_state.numpy()
+            m_mps = m_cpu.to("mps")
+            with torch_mod.inference_mode():
+                o_mps = m_mps(pixel_values=probe.to("mps")).last_hidden_state.cpu().numpy()
+            err = float(np.max(np.abs(o_cpu - o_mps)))
+            del m_mps, m_cpu
+            if err < 1e-4:
+                return "mps"
+        except Exception:
+            pass
+    torch_mod.set_num_threads(4)
+    return "cpu"
 
-    def __init__(self, model_dir: str | Path, *, device: str = "cpu", token_mode: str = "drop") -> None:
-        if token_mode not in ("drop", "mask"):
+
+class FrozenDinov2PatchBackbone:
+    """Lazy-import frozen DINOv2-base wrapper (768D patch_mean or 1536D L2([CLS, patch_mean]))."""
+
+    def __init__(
+        self,
+        model_dir: str | Path,
+        *,
+        device: str = "auto",
+        token_mode: str = "drop",
+        pooling: str = "patch_mean_unnorm_768",
+    ) -> None:
+        if token_mode not in ("drop", "mask", "none"):
             raise ValueError(f"Unsupported token_mode: {token_mode}")
+        if pooling not in VALID_POOLINGS:
+            raise ValueError(f"Unsupported pooling: {pooling}")
         import torch
         from transformers import Dinov2Model
 
         self.torch = torch
-        self.device = device
         self.token_mode = token_mode
-        self.model = Dinov2Model.from_pretrained(str(model_dir), local_files_only=True).to(device).eval()
-        self._mean = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32, device=device).view(1, 3, 1, 1)
-        self._std = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32, device=device).view(1, 3, 1, 1)
+        self.pooling = pooling
+        self.device = _select_device_with_parity(torch, Dinov2Model, model_dir) if device == "auto" else device
+        if self.device == "cpu":
+            torch.set_num_threads(4)
+        self.model = Dinov2Model.from_pretrained(str(model_dir), local_files_only=True).to(self.device).eval()
+        self._mean = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32, device=self.device).view(1, 3, 1, 1)
+        self._std = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32, device=self.device).view(1, 3, 1, 1)
+
+    def _pool_tokens(self, hs: Any) -> Any:
+        pm = hs[:, 1:, :].mean(dim=1)
+        if self.pooling == "cls_patch_mean_l2_1536":
+            cat = self.torch.cat([hs[:, 0, :], pm], dim=-1)
+            return self.torch.nn.functional.normalize(cat, p=2, dim=-1)
+        return pm
+
+    def encode_batch(self, crops_rgb: list[np.ndarray]) -> np.ndarray:
+        """Encode a batch of full RGB 224x224 crops in float32 (no masking)."""
+        torch = self.torch
+        arr = np.stack([np.ascontiguousarray(c) for c in crops_rgb], axis=0).astype(np.float32) / 255.0
+        with torch.inference_mode():
+            x = torch.from_numpy(arr).to(self.device, dtype=torch.float32).permute(0, 3, 1, 2).contiguous()
+            x = (x - self._mean) / self._std
+            hs = self.model(pixel_values=x).last_hidden_state.float()
+            out = self._pool_tokens(hs)
+        return out.detach().cpu().numpy().astype(np.float32)
 
     def __call__(self, crop_rgb: np.ndarray, keep_patch_mask: np.ndarray | None = None) -> np.ndarray:
+        if keep_patch_mask is None or bool(np.all(keep_patch_mask)):
+            return self.encode_batch([crop_rgb])[0]
+        if self.token_mode == "none":
+            raise ValueError("Token masking requested when token_mode='none'.")
+
         torch = self.torch
         with torch.inference_mode():
             x = torch.from_numpy(np.ascontiguousarray(crop_rgb)).to(self.device, dtype=torch.float32) / 255.0
             x = x.permute(2, 0, 1).unsqueeze(0)
             x = (x - self._mean) / self._std
-
-            if keep_patch_mask is None or bool(np.all(keep_patch_mask)):
-                hs = self.model(pixel_values=x).last_hidden_state
-                return hs[0, 1:, :].mean(dim=0).detach().cpu().numpy().astype(np.float32)
 
             keep_flat = torch.from_numpy(np.asarray(keep_patch_mask, dtype=bool).reshape(-1)).to(self.device)
             emb = self.model.embeddings
@@ -235,5 +315,5 @@ class FrozenDinov2PatchBackbone:
                 seq = torch.cat((cls_tokens, patch_tokens), dim=1)
                 hidden = seq + emb.interpolate_pos_encoding(seq, height, width).to(seq.dtype)
             enc = self.model.encoder(hidden).last_hidden_state
-            enc = self.model.layernorm(enc)
-            return enc[0, 1:, :].mean(dim=0).detach().cpu().numpy().astype(np.float32)
+            enc = self.model.layernorm(enc).float()
+            return self._pool_tokens(enc)[0].detach().cpu().numpy().astype(np.float32)

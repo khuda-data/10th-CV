@@ -19,6 +19,10 @@ except ImportError:  # pragma: no cover
 
 SCHEMA_VERSION = "selfie_bundle_v1"
 MAX_SUBSPACE_K = 8
+VALID_POOLINGS: dict[str, int] = {
+    "patch_mean_unnorm_768": 768,
+    "cls_patch_mean_l2_1536": 1536,
+}
 REQUIRED_MANIFEST_KEYS: tuple[str, ...] = (
     "schema_version",
     "artifact_id",
@@ -66,7 +70,7 @@ def sha256_file(path: str | Path) -> str:
     return h.hexdigest()
 
 
-def _validate_manifest(manifest: dict[str, Any]) -> None:
+def _validate_manifest(manifest: dict[str, Any]) -> int:
     missing = [k for k in REQUIRED_MANIFEST_KEYS if k not in manifest]
     if missing:
         raise ValueError(f"manifest missing required keys: {missing}")
@@ -76,6 +80,10 @@ def _validate_manifest(manifest: dict[str, Any]) -> None:
     bb = manifest["backbone"]
     if not isinstance(bb, dict) or "backbone_id" not in bb or "pooling" not in bb:
         raise ValueError("manifest.backbone must contain 'backbone_id' and 'pooling'.")
+    pooling = bb["pooling"]
+    if pooling not in VALID_POOLINGS:
+        raise ValueError(f"Unsupported backbone.pooling: {pooling} (valid: {sorted(VALID_POOLINGS)})")
+    feat_dim = VALID_POOLINGS[pooling]
 
     pp = manifest["preprocess"]
     if not isinstance(pp, dict):
@@ -110,9 +118,10 @@ def _validate_manifest(manifest: dict[str, Any]) -> None:
             f"manifest.geom_feature_names must equal {GEOM_FEATURE_NAMES}, "
             f"got {tuple(manifest['geom_feature_names'])}"
         )
+    return feat_dim
 
 
-def _validate_arrays(weights: dict[str, np.ndarray], num_geom: int) -> None:
+def _validate_arrays(weights: dict[str, np.ndarray], num_geom: int, feat_dim: int = 768) -> None:
     missing = [k for k in REQUIRED_WEIGHT_KEYS if k not in weights]
     if missing:
         raise ValueError(f"weights.npz missing required keys: {missing}")
@@ -124,13 +133,13 @@ def _validate_arrays(weights: dict[str, np.ndarray], num_geom: int) -> None:
             raise ValueError(f"weights['{k}'] contains non-finite values.")
 
     p = weights["P"]
-    if p.ndim != 2 or p.shape[0] != 768 or not (1 <= int(p.shape[1]) <= MAX_SUBSPACE_K):
+    if p.ndim != 2 or p.shape[0] != feat_dim or not (1 <= int(p.shape[1]) <= MAX_SUBSPACE_K):
         raise ValueError(
-            f"weights['P'] must have shape (768, k) with 1 <= k <= {MAX_SUBSPACE_K}, got {p.shape}"
+            f"weights['P'] must have shape ({feat_dim}, k) with 1 <= k <= {MAX_SUBSPACE_K}, got {p.shape}"
         )
     k_dim = int(p.shape[1])
-    if weights["scut_w"].shape != (768,):
-        raise ValueError(f"weights['scut_w'] must have shape (768,), got {weights['scut_w'].shape}")
+    if weights["scut_w"].shape != (feat_dim,):
+        raise ValueError(f"weights['scut_w'] must have shape ({feat_dim},), got {weights['scut_w'].shape}")
     if weights["scut_b"].shape != ():
         raise ValueError(f"weights['scut_b'] must be scalar (), got {weights['scut_b'].shape}")
     if weights["spline_knots"].shape != (3,):
@@ -158,10 +167,10 @@ def save_bundle(
     sealed = dict(manifest)
     sealed["schema_version"] = SCHEMA_VERSION
     sealed.setdefault("weights_sha256", "0" * 64)
-    _validate_manifest(sealed)
+    feat_dim = _validate_manifest(sealed)
 
     w_dict = {k: np.asarray(arrays[k], dtype=np.float32) for k in REQUIRED_WEIGHT_KEYS}
-    _validate_arrays(w_dict, len(sealed["geom_feature_names"]))
+    _validate_arrays(w_dict, len(sealed["geom_feature_names"]), feat_dim=feat_dim)
 
     out.mkdir(parents=True, exist_ok=True)
     weights_path = out / "weights.npz"
@@ -169,7 +178,7 @@ def save_bundle(
     sealed["weights_sha256"] = sha256_file(weights_path)
 
     manifest_path = out / "manifest.json"
-    manifest_path.write_text(json.dumps(sealed, ensure_ascii=False, indent=2), encoding="utf-8")
+    manifest_path.write_text(json.dumps(sealed, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return manifest_path, weights_path
 
 
@@ -186,7 +195,7 @@ def load_bundle(
         raise FileNotFoundError(f"Bundle incomplete in {root}: need manifest.json and weights.npz")
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    _validate_manifest(manifest)
+    feat_dim = _validate_manifest(manifest)
 
     actual_sha = sha256_file(weights_path)
     if actual_sha != manifest["weights_sha256"]:
@@ -204,5 +213,5 @@ def load_bundle(
 
     with np.load(str(weights_path), allow_pickle=False) as data:
         weights = {k: data[k] for k in data.files}
-    _validate_arrays(weights, len(manifest["geom_feature_names"]))
+    _validate_arrays(weights, len(manifest["geom_feature_names"]), feat_dim=feat_dim)
     return manifest, weights
