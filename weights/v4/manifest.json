@@ -1,15 +1,15 @@
 {
   "schema_version": "selfie_bundle_v1",
-  "artifact_id": "selfie_v4_1536_unified_20270102",
+  "artifact_id": "selfie_v4_1_pm768_symgeom_20270102",
   "eval_eligible": true,
-  "git_sha": "29a6e4bf2535f1452e7421faa7f08cf7498baa78",
-  "weights_sha256": "c7c0e2707c56701dbf2ba6efbf7b9bda270b5dc92e97e741e75a2fcd2a527132",
+  "git_sha": "2207957f80dbd81e84a7f4f74248dc511a08aab5",
+  "weights_sha256": "98462e284547a83e93c8fe0809464da7f0704a0c8695747c6b1ad8431e0c0692",
   "dinov2_safetensors_sha256": "d73036b56966966d07975d696bde331762f37297e2f095de8cea0040c3aa0841",
-  "scut_prior_sha256": "bf8a15c40311118286b1e76bddde8843aa07ace0e63f67aafeeefce293f0a046",
+  "scut_prior_sha256": "f99409c8eab1b8fad633bd718f40e9a62e6923516508ae4963a5dca5b8ac823a",
   "backbone": {
     "backbone_id": "facebook/dinov2-base",
     "revision": "f9e44c814b77203eaa57a6bdbbd535f21ede1415",
-    "pooling": "cls_patch_mean_l2_1536",
+    "pooling": "patch_mean_l2_768",
     "image_size": 224,
     "patch_size": 14,
     "grid_hw": [
@@ -51,13 +51,13 @@
     "algorithm": "loo_4slot"
   },
   "calibration": {
-    "sigma_side": 0.0868,
-    "sigma_angle": 0.16251,
+    "sigma_side": 0.1357,
+    "sigma_angle": 0.25406,
     "sigma_phi": {
-      "eyes_brows": 0.04,
-      "nose": 0.025,
-      "jaw_lower": 0.045,
-      "skin_global": 0.04
+      "eyes_brows": 0.0626,
+      "nose": 0.0391,
+      "jaw_lower": 0.0704,
+      "skin_global": 0.0626
     },
     "side_abstain_k": 0.75,
     "angle_band_k": 0.75,
@@ -68,7 +68,11 @@
       -30.0,
       30.0
     ],
-    "front_yaw_deg": 5.0
+    "front_yaw_deg": 5.0,
+    "ear_diff_yaw_baseline": [
+      0.006432,
+      -0.00425
+    ]
   },
   "geom_feature_names": [
     "ear_mean",

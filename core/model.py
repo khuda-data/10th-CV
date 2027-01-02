@@ -1,4 +1,4 @@
-"""Unified flip-symmetrized scorer S_sym, DINOv2 (768D / 1536D), and 4-slot pixel occlusion."""
+"""Unified flip-symmetrized scorer S_sym, DINOv2 (768D patch_mean / 1536D), and 4-slot pixel occlusion."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -246,7 +246,7 @@ def _select_device_with_parity(torch_mod: Any, model_cls: Any, model_dir: str | 
 
 
 class FrozenDinov2PatchBackbone:
-    """Lazy-import frozen DINOv2-base wrapper (768D patch_mean or 1536D L2([CLS, patch_mean]))."""
+    """Lazy-import frozen DINOv2-base wrapper (768D patch_mean / L2 patch_mean or 1536D L2([CLS, patch_mean]))."""
 
     def __init__(
         self,
@@ -278,6 +278,8 @@ class FrozenDinov2PatchBackbone:
 
     def _pool_tokens(self, hs: Any) -> Any:
         pm = hs[:, 1:, :].mean(dim=1)
+        if self.pooling == "patch_mean_l2_768":
+            return self.torch.nn.functional.normalize(pm, p=2, dim=-1)
         if self.pooling == "cls_patch_mean_l2_1536":
             cat = self.torch.cat([hs[:, 0, :], pm], dim=-1)
             return self.torch.nn.functional.normalize(cat, p=2, dim=-1)

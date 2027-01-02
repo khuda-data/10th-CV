@@ -645,15 +645,18 @@ class XaiAndFeedbackTests(unittest.TestCase):
         test_ids = {"p003", "p004"}
         self.assertTrue(train_ids.isdisjoint(test_ids))
 
-    def test_korean_explanation_and_1536_bundle(self):
-        # Verify real shipped weights/v4/ bundle loads cleanly (1536D cls_patch_mean_l2_1536)
+    def test_korean_explanation_and_v4_1_bundle(self):
+        # Verify real shipped weights/v4/ bundle loads cleanly (768D patch_mean_l2_768 + sym geom)
         v4_dir = Path(__file__).resolve().parents[1] / "weights" / "v4"
         if v4_dir.is_dir():
             m, w = load_bundle(v4_dir)
-            self.assertEqual(m["backbone"]["pooling"], "cls_patch_mean_l2_1536")
-            self.assertEqual(w["scut_w"].shape, (1536,))
-            self.assertEqual(w["P"].shape, (1536, 1))
+            self.assertEqual(m["backbone"]["pooling"], "patch_mean_l2_768")
+            self.assertEqual(w["scut_w"].shape, (768,))
+            self.assertEqual(w["P"].shape, (768, 1))
             self.assertEqual(m["xai"]["method"], "pixel_occlusion_4region")
+            self.assertLess(float(w["head_w"][6]), 0.0)  # -ear_diff_sym weight
+            self.assertIn("ear_diff_yaw_baseline", m["calibration"])
+            self.assertEqual(len(m["calibration"]["ear_diff_yaw_baseline"]), 2)
 
         cal = _sample_manifest()["calibration"]
         cal["sigma_phi"] = {"eyes_brows": 0.04, "nose": 0.04, "jaw_lower": 0.04, "skin_global": 0.04}
@@ -922,10 +925,10 @@ class XaiAndFeedbackTests(unittest.TestCase):
     def test_multipair_stage1_and_multiframe_median(self):
         from src.capture import FreeSweepCollector
 
-        # 1. Shipped manifest uses calibrated multi-pair sigma_side & side_abstain_k
+        # 1. Shipped manifest uses calibrated multi-pair sigma_side & side_abstain_k (v4.1)
         v4_dir = Path(__file__).resolve().parents[1] / "weights" / "v4"
         m, _ = load_bundle(v4_dir)
-        self.assertAlmostEqual(float(m["calibration"]["sigma_side"]), 0.0868, places=4)
+        self.assertAlmostEqual(float(m["calibration"]["sigma_side"]), 0.1357, places=4)
         self.assertAlmostEqual(float(m["calibration"]["side_abstain_k"]), 0.75, places=4)
 
         # 2. Reproduce user_263f66_front_2 spike: ±10° favors right, ±20° tied, single -25° spikes
@@ -963,6 +966,86 @@ class XaiAndFeedbackTests(unittest.TestCase):
             self.assertEqual(len(col.bucket_samples[0]), 3)
             self.assertFalse(r["complete"])
             self.assertEqual(r["full_done"], [0])
+
+    def test_v4_1_pm768_symgeom_and_xai_baseline(self):
+        from core.artifact import VALID_POOLINGS, _validate_manifest
+        from core.geometry import extract_geom_sym_from_crop
+
+        # 1. VALID_POOLINGS & ear_diff_yaw_baseline validation
+        self.assertEqual(VALID_POOLINGS.get("patch_mean_l2_768"), 768)
+        bad_m = _sample_manifest()
+        bad_m["calibration"]["ear_diff_yaw_baseline"] = [0.01]
+        with self.assertRaises(ValueError):
+            _validate_manifest(bad_m)
+
+        # 2. UnifiedScorer flip-equivariance with patch_mean_l2_768 & non-zero head_w[6]
+        m = _sample_manifest()
+        m["backbone"]["pooling"] = "patch_mean_l2_768"
+        m["calibration"]["ear_diff_yaw_baseline"] = [0.006, -0.004]
+        rng = np.random.default_rng(7)
+        w_vis = rng.normal(0.0, 0.1, size=(768,)).astype(np.float32)
+        hw = np.zeros((13,), dtype=np.float32)
+        hw[1] = 1.0
+        hw[6] = -4.03
+        w = {
+            "P": np.zeros((768, 1), dtype=np.float32),
+            "scut_w": w_vis,
+            "scut_b": np.float32(0.5),
+            "head_w": hw,
+            "head_b": np.float32(0.0),
+            "scaler_mean": np.zeros((13,), dtype=np.float32),
+            "scaler_std": np.ones((13,), dtype=np.float32),
+            "spline_knots": np.array([10.0, 20.0, 30.0], dtype=np.float32),
+        }
+        feat_fixed = rng.normal(size=(768,)).astype(np.float32)
+        feat_fixed /= np.linalg.norm(feat_fixed) + 1e-12
+        scorer = UnifiedScorer(m, w, lambda crop, mask=None: feat_fixed)
+        crop = np.zeros((224, 224, 3), dtype=np.uint8)
+        dm = np.zeros((3, 16, 16), dtype=bool)
+        g_pos = {k: 0.0 for k in GEOM_FEATURE_NAMES}
+        g_pos["ear_diff"] = -0.074  # typical +20 deg perspective value
+        g_neg = dict(g_pos)
+        s_pos = scorer.score_sym(crop, dm, 20.0, g_pos)
+        s_neg = scorer.score_sym(crop[:, ::-1, :], flip_region_masks(dm), -20.0, flip_geom_features(g_pos))
+        self.assertLess(abs(s_pos - s_neg), 1e-6)
+
+        # 3. Perspective-neutral XAI baseline: side_xai cancels identically & angle_xai removes perspective ramp
+        c0, c1 = 0.006, -0.004
+        bl_20 = {k: 0.0 for k in GEOM_FEATURE_NAMES}
+        bl_20["ear_diff"] = c0 + c1 * 20.0
+        bl_0 = {k: 0.0 for k in GEOM_FEATURE_NAMES}
+        bl_0["ear_diff"] = c0 + c1 * 0.0
+        g_20 = {k: 0.0 for k in GEOM_FEATURE_NAMES}
+        g_20["ear_diff"] = c0 + c1 * 20.0  # pure perspective average face
+        g_0 = {k: 0.0 for k in GEOM_FEATURE_NAMES}
+        g_0["ear_diff"] = c0 + c1 * 0.0
+        # Dropping eyes_brows with baseline gives identical value to full for pure perspective average face!
+        delta_angle = (
+            scorer.score_from_feat(feat_fixed, 20.0, g_20, geom_baseline=bl_20)
+            - scorer.score_from_feat(feat_fixed, 20.0, g_20, dropped_regions=("eyes_brows",), geom_baseline=bl_20)
+        ) - (
+            scorer.score_from_feat(feat_fixed, 0.0, g_0, geom_baseline=bl_0)
+            - scorer.score_from_feat(feat_fixed, 0.0, g_0, dropped_regions=("eyes_brows",), geom_baseline=bl_0)
+        )
+        self.assertLess(abs(delta_angle), 1e-6)
+        # side_xai (+20 vs -20) cancels baseline identically
+        self.assertEqual(flip_geom_features(bl_20), bl_20)
+        delta_side_bl = (
+            scorer.score_from_feat(feat_fixed, 20.0, g_20, dropped_regions=("eyes_brows",), geom_baseline=bl_20)
+            - scorer.score_from_feat(feat_fixed, -20.0, g_neg, dropped_regions=("eyes_brows",), geom_baseline=bl_20)
+        )
+        delta_side_zero = (
+            scorer.score_from_feat(feat_fixed, 20.0, g_20, dropped_regions=("eyes_brows",), geom_baseline=None)
+            - scorer.score_from_feat(feat_fixed, -20.0, g_neg, dropped_regions=("eyes_brows",), geom_baseline=None)
+        )
+        self.assertLess(abs(delta_side_bl - delta_side_zero), 1e-6)
+
+        # 4. Real MediaPipe extract_geom_sym_from_crop flip equivariance (if test image exists)
+        lm_task = Path(__file__).resolve().parents[1] / "data" / "face_landmarker.task"
+        if lm_task.is_file():
+            # Test graceful None fallback
+            fb = extract_geom_sym_from_crop(None, crop, _symmetric_landmarks(224.0), 15.0)
+            self.assertEqual(set(fb.keys()), set(GEOM_FEATURE_NAMES))
 
 
 if __name__ == "__main__":

@@ -171,7 +171,7 @@ def inspect_frame(mesh, rgb: np.ndarray, *, lighting_threshold: float = 0.20) ->
         "delta_l_cheek": delta_l,
         "lighting_warning": light_warn,
         "yaw_sign_ok": True,
-        "hint": "조명이 한쪽으로 쏠렸어요. 정면 빛을 맞춰 주세요" if light_warn else "좋아요! 고개를 좌우로 천천히 돌려 보세요",
+        "hint": "조명이 한쪽으로 쏠렸어요. 정면 빛을 맞춰 주세요" if light_warn else "좋아요! 무표정으로 고개를 좌우로 천천히 돌려 보세요",
     }
 
 

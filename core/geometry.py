@@ -125,3 +125,45 @@ def mask_geom_features(
 
 def geom_dict_to_vector(feats: dict[str, float]) -> np.ndarray:
     return np.array([float(feats[k]) for k in GEOM_FEATURE_NAMES], dtype=np.float32)
+
+
+def extract_geom_sym_from_crop(
+    landmarker: object,
+    crop_rgb: np.ndarray,
+    fallback_lm_px: np.ndarray,
+    fallback_yaw_deg: float,
+) -> dict[str, float]:
+    """Extract strictly flip-symmetrized geometric ratios by averaging orig and flipped MediaPipe runs.
+
+    Falls back to extract_geom_features(fallback_lm_px, fallback_yaw_deg) if either pass fails to
+    detect face landmarks or transformation matrixes.
+    """
+    if landmarker is None:
+        return extract_geom_features(fallback_lm_px, fallback_yaw_deg)
+    import mediapipe as mp
+
+    try:
+        from core.pose import rotation_matrix_to_canonical_ypr
+    except ImportError:  # pragma: no cover
+        from pose import rotation_matrix_to_canonical_ypr
+
+    crop_c = np.ascontiguousarray(crop_rgb)
+    crop_f = np.ascontiguousarray(crop_c[:, ::-1, :])
+    h, w = crop_c.shape[:2]
+
+    def _run_one(rgb: np.ndarray) -> dict[str, float] | None:
+        mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        res = landmarker.detect(mp_img)  # type: ignore[attr-defined]
+        if not res.face_landmarks or not res.facial_transformation_matrixes:
+            return None
+        pts = np.array([(v.x * w, v.y * h) for v in res.face_landmarks[0]], dtype=np.float64)
+        rot = np.asarray(res.facial_transformation_matrixes[0], dtype=np.float64)[:3, :3]
+        yaw, _, _ = rotation_matrix_to_canonical_ypr(rot)
+        return extract_geom_features(pts, yaw, frame_is_mirrored=False)
+
+    g1 = _run_one(crop_c)
+    g2 = _run_one(crop_f)
+    if g1 is None or g2 is None:
+        return extract_geom_features(fallback_lm_px, fallback_yaw_deg)
+    return {k: 0.5 * (float(g1[k]) + float(g2[k])) for k in GEOM_FEATURE_NAMES}
+

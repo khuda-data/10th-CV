@@ -1,4 +1,4 @@
-"""SelfiePreference v4 Engine: single frozen DINOv2-base (1536D) + 4-slot occlusion XAI."""
+"""SelfiePreference v4.1 Engine: single frozen DINOv2-base (768D L2 patch_mean) + flip-sym geometry + 4-slot XAI."""
 from __future__ import annotations
 
 import base64
@@ -17,7 +17,7 @@ import numpy as np
 try:
     from core.artifact import load_bundle
     from core.feedback import append_feedback
-    from core.geometry import extract_geom_features, flip_geom_features
+    from core.geometry import GEOM_FEATURE_NAMES, extract_geom_features, extract_geom_sym_from_crop, flip_geom_features
     from core.masks import REGION_IDS, compute_region_patch_masks
     from core.model import FrozenDinov2PatchBackbone, UnifiedScorer, compute_4slot_pixel_masks, occlude_pixels
     from core.xai import SLOTS_4, build_korean_explanation, evaluate_decision_and_xai, loo_4slot
@@ -25,7 +25,7 @@ try:
 except ImportError:  # pragma: no cover
     from ..core.artifact import load_bundle
     from ..core.feedback import append_feedback
-    from ..core.geometry import extract_geom_features, flip_geom_features
+    from ..core.geometry import GEOM_FEATURE_NAMES, extract_geom_features, extract_geom_sym_from_crop, flip_geom_features
     from ..core.masks import REGION_IDS, compute_region_patch_masks
     from ..core.model import FrozenDinov2PatchBackbone, UnifiedScorer, compute_4slot_pixel_masks, occlude_pixels
     from ..core.xai import SLOTS_4, build_korean_explanation, evaluate_decision_and_xai, loo_4slot
@@ -60,7 +60,7 @@ def encode_preview(tile: np.ndarray) -> str:
 
 
 class V4Engine:
-    """Single-backbone v4 engine (DINOv2-base 1536D, zero OpenCLIP dependency)."""
+    """Single-backbone v4.1 engine (DINOv2-base 768D/1536D + flip-sym MediaPipe geometry, zero OpenCLIP)."""
 
     def __init__(self, bundle_dir: Path | None = None, model_dir: Path | None = None) -> None:
         bdir = bundle_dir or (ROOT / "weights" / "v4")
@@ -85,9 +85,43 @@ class V4Engine:
         self.lighting_threshold = float(self.manifest["calibration"]["lighting_warn_threshold"])
         self.min_symmetric_pairs = int(self.manifest["preprocess"].get("min_symmetric_pairs", 2))
         self.max_pair_pose_err_deg = float(self.manifest["preprocess"].get("max_pair_pose_err_deg", 4.0))
+        bl_cfg = self.manifest["calibration"].get("ear_diff_yaw_baseline")
+        self._ear_diff_yaw_baseline: tuple[float, float] | None = (
+            (float(bl_cfg[0]), float(bl_cfg[1])) if bl_cfg is not None else None
+        )
+        self._geom_landmarker: Any = None
+        lm_task = ROOT / "data" / "face_landmarker.task"
+        if lm_task.is_file():
+            from mediapipe.tasks import python as mp_python
+            from mediapipe.tasks.python import vision as mp_vision
+
+            self._geom_landmarker = mp_vision.FaceLandmarker.create_from_options(
+                mp_vision.FaceLandmarkerOptions(
+                    base_options=mp_python.BaseOptions(model_asset_buffer=lm_task.read_bytes()),
+                    output_facial_transformation_matrixes=True,
+                    num_faces=1,
+                    min_face_detection_confidence=0.4,
+                    min_face_presence_confidence=0.4,
+                )
+            )
+
+    def _extract_geom(self, frame: CaptureFrame) -> dict[str, float]:
+        if self._geom_landmarker is not None:
+            return extract_geom_sym_from_crop(
+                self._geom_landmarker, frame.crop_rgb, frame.lm_crop_px, frame.yaw_deg
+            )
+        return extract_geom_features(frame.lm_crop_px, frame.yaw_deg)
+
+    def _xai_geom_baseline(self, yaw_deg: float) -> dict[str, float] | None:
+        if self._ear_diff_yaw_baseline is None:
+            return None
+        c0, c1 = self._ear_diff_yaw_baseline
+        bl = {k: 0.0 for k in GEOM_FEATURE_NAMES}
+        bl["ear_diff"] = float(c0 + c1 * abs(float(yaw_deg)))
+        return bl
 
     def score_frame(self, frame: CaptureFrame) -> tuple[float, dict[str, float], np.ndarray]:
-        geom = extract_geom_features(frame.lm_crop_px, frame.yaw_deg)
+        geom = self._extract_geom(frame)
         mask_out = compute_region_patch_masks(
             frame.lm_crop_px,
             image_size=224,
@@ -117,7 +151,7 @@ class V4Engine:
         for fr in samples:
             crops.append(fr.crop_rgb)
             crops.append(np.ascontiguousarray(fr.crop_rgb[:, ::-1, :]))
-            g = extract_geom_features(fr.lm_crop_px, fr.yaw_deg)
+            g = self._extract_geom(fr)
             geoms.append(g)
             geoms_f.append(flip_geom_features(g))
         feats = self.backbone.encode_batch(crops)
@@ -127,7 +161,9 @@ class V4Engine:
             s_f = self.scorer.score_from_feat(feats[2 * i + 1], -fr.yaw_deg, geoms_f[i])
             sample_scores.append(0.5 * (s_o + s_f))
         score_med = float(np.median(sample_scores))
-        rep_geom = extract_geom_features(rep.lm_crop_px, rep.yaw_deg)
+        rep_geom = next((geoms[i] for i, fr in enumerate(samples) if fr.frame_id == rep.frame_id), None)
+        if rep_geom is None:
+            rep_geom = self._extract_geom(rep)
         if self.manifest["xai"].get("method") == "pixel_occlusion_4region":
             h, w = rep.crop_rgb.shape[:2]
             slot_masks = compute_4slot_pixel_masks(rep.lm_crop_px, h, w)
@@ -152,13 +188,19 @@ class V4Engine:
             crops.append(np.ascontiguousarray(oc[:, ::-1, :]))
         feats = self.backbone.encode_batch(crops)
         geom_f = flip_geom_features(geom)
+        base_o = self._xai_geom_baseline(frame.yaw_deg)
+        base_f = flip_geom_features(base_o) if base_o is not None else None
 
         out: dict[str, float] = {}
         keys = ("full",) + SLOTS_4
         for idx, k in enumerate(keys):
             dropped = (k,) if k in REGION_IDS else ()
-            s_o = self.scorer.score_from_feat(feats[2 * idx], frame.yaw_deg, geom, dropped_regions=dropped)
-            s_f = self.scorer.score_from_feat(feats[2 * idx + 1], -frame.yaw_deg, geom_f, dropped_regions=dropped)
+            s_o = self.scorer.score_from_feat(
+                feats[2 * idx], frame.yaw_deg, geom, dropped_regions=dropped, geom_baseline=base_o
+            )
+            s_f = self.scorer.score_from_feat(
+                feats[2 * idx + 1], -frame.yaw_deg, geom_f, dropped_regions=dropped, geom_baseline=base_f
+            )
             out[k] = 0.5 * (s_o + s_f)
         return out
 

@@ -21,6 +21,7 @@ SCHEMA_VERSION = "selfie_bundle_v1"
 MAX_SUBSPACE_K = 8
 VALID_POOLINGS: dict[str, int] = {
     "patch_mean_unnorm_768": 768,
+    "patch_mean_l2_768": 768,
     "cls_patch_mean_l2_1536": 1536,
 }
 REQUIRED_MANIFEST_KEYS: tuple[str, ...] = (
@@ -122,6 +123,16 @@ def _validate_manifest(manifest: dict[str, Any]) -> int:
         val = s_phi[r]
         if isinstance(val, bool) or not isinstance(val, (int, float)) or not np.isfinite(float(val)) or float(val) < 0.0:
             raise ValueError(f"manifest.calibration.sigma_phi['{r}'] must be a finite number >= 0.0, got {val!r}.")
+    if "ear_diff_yaw_baseline" in cal:
+        bl = cal["ear_diff_yaw_baseline"]
+        if (
+            not isinstance(bl, (list, tuple))
+            or len(bl) != 2
+            or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not np.isfinite(float(v)) for v in bl)
+        ):
+            raise ValueError(
+                f"manifest.calibration.ear_diff_yaw_baseline must be a 2-element list of finite numbers, got {bl!r}."
+            )
     if tuple(manifest["geom_feature_names"]) != GEOM_FEATURE_NAMES:
         raise ValueError(
             f"manifest.geom_feature_names must equal {GEOM_FEATURE_NAMES}, "
