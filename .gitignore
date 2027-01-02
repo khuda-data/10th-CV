@@ -82,6 +82,7 @@ __pycache__/
 *.pyc
 .DS_Store
 SelfieV3_*/
+SelfieV4_*/
 local_captures/
 feedback*.jsonl
 *.enc

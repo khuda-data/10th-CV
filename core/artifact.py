@@ -10,11 +10,11 @@ import numpy as np
 
 try:
     from core.geometry import GEOM_FEATURE_NAMES
-    from core.masks import REGION_IDS
+    from core.masks import CANVAS_ID, REGION_IDS
     from core.pose import YAW_SIGN_CONVENTION
 except ImportError:  # pragma: no cover
     from geometry import GEOM_FEATURE_NAMES
-    from masks import REGION_IDS
+    from masks import CANVAS_ID, REGION_IDS
     from pose import YAW_SIGN_CONVENTION
 
 SCHEMA_VERSION = "selfie_bundle_v1"
@@ -111,8 +111,17 @@ def _validate_manifest(manifest: dict[str, Any]) -> int:
     if cal_missing:
         raise ValueError(f"manifest.calibration missing required keys: {cal_missing}")
     s_phi = cal["sigma_phi"]
-    if not isinstance(s_phi, dict) or any(r not in s_phi for r in REGION_IDS):
-        raise ValueError(f"manifest.calibration.sigma_phi must contain all {list(REGION_IDS)}.")
+    required_phi_keys = (
+        REGION_IDS + (CANVAS_ID,)
+        if xai.get("method") == "pixel_occlusion_4region"
+        else REGION_IDS
+    )
+    if not isinstance(s_phi, dict) or any(r not in s_phi for r in required_phi_keys):
+        raise ValueError(f"manifest.calibration.sigma_phi must contain all {list(required_phi_keys)}.")
+    for r in required_phi_keys:
+        val = s_phi[r]
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not np.isfinite(float(val)) or float(val) < 0.0:
+            raise ValueError(f"manifest.calibration.sigma_phi['{r}'] must be a finite number >= 0.0, got {val!r}.")
     if tuple(manifest["geom_feature_names"]) != GEOM_FEATURE_NAMES:
         raise ValueError(
             f"manifest.geom_feature_names must equal {GEOM_FEATURE_NAMES}, "

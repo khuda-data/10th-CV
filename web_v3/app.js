@@ -16,7 +16,7 @@ let spriteSignMult = -1;
 let photos = {};
 let sortedBucketKeys = [];
 let previewIndex = 0;
-let recommendedYaw = 0;
+let recommendedYaw = null;
 let chosenSat = null;
 
 async function api(path, body = '', tab = key, keepalive = false) {
@@ -119,8 +119,15 @@ $('start').onclick = async () => {
     if (key !== id) { camera.getTracks().forEach(t => t.stop()); return; }
     stream = camera; video.srcObject = stream; await video.play();
     if (key !== id) return;
+    for (let i = 0; i < 50 && (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0); i++) {
+      await wait(60);
+      if (key !== id || stage !== 'capture') return;
+    }
     const init = await api('start', '', id);
-    if (key !== id) return;
+    if (key !== id) {
+      api('clear', '', id, true).catch(() => {});
+      return;
+    }
     if (Array.isArray(init.buckets) && init.buckets.length) {
       buckets = init.buckets.map(Number);
       buildTicks();
@@ -177,12 +184,16 @@ function updateLightPill(dl, warn) {
 async function loop(id) {
   try {
     while (id === key && stage === 'capture') {
-      if (!stream.active || video.readyState < 2) throw Error('카메라 연결을 확인해 주세요.');
+      if (!stream.active || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+        await wait(60);
+        continue;
+      }
       const scale = Math.min(1, 640 / Math.max(video.videoWidth, video.videoHeight));
       const w = canvas.width = Math.round(video.videoWidth * scale);
       const h = canvas.height = Math.round(video.videoHeight * scale);
       ctx.drawImage(video, 0, 0, w, h);
       const image = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.90));
+      if (!image) { await wait(60); continue; }
       if (key !== id || stage !== 'capture') return;
       const s = await api(active ? 'frame' : 'preview', image, id);
       if (key !== id || stage !== 'capture') return;
@@ -190,7 +201,7 @@ async function loop(id) {
       $('go').disabled = s.yaw === null;
       $('finishBtn').disabled = !s.can_finish;
       txt('actual', s.yaw === null ? '얼굴 찾는 중' : fmtYaw(s.yaw));
-      txt('hint', s.hint);
+      txt('hint', s.yaw_sign_ok === false ? '카메라 좌우 반전 설정을 확인해 주세요.' : s.hint);
       txt('counter', s.count + ' / ' + s.total + ' 구간 완료');
       txt('motion', active ? (s.complete ? '분석 준비 완료!' : '천천히 좌우로 회전하세요') : '정면을 바라보세요');
       updateLightPill(s.lighting_imbalance, s.lighting_warning);
@@ -198,7 +209,7 @@ async function loop(id) {
       [...$('ticks').children].forEach((el, i) => {
         const b = buckets[i];
         el.classList.toggle('done', s.done.includes(b));
-        el.classList.toggle('now', s.yaw !== null && Math.abs(b - s.yaw) <= 4.5);
+        el.classList.toggle('now', s.yaw !== null && Math.abs(b - s.yaw) <= 3.0);
       });
 
       if (s.complete && active) {
@@ -231,13 +242,15 @@ async function waitForResult(id) {
   while (id === key && stage === 'analyzing') {
     const s = await api('status', '', id);
     if (id !== key) return;
-    txt('anProgress', s.loading ? 'AI 모델 불러오는 중…' : (s.analyzing ? '4개 부위 근거 계산 중…' : '프레임 점수 계산 ' + s.scored + ' / ' + s.total));
-    $('anBar').value = s.result ? 1 : (s.analyzing ? 0.85 : 0.75 * s.scored / Math.max(1, s.total));
+    const capTotal = Math.max(1, Number(s.count || s.total || 7));
+    txt('anProgress', s.loading ? 'AI 모델 불러오는 중…' : (s.analyzing ? '4개 부위 근거 계산 중…' : '프레임 점수 계산 ' + s.scored + ' / ' + capTotal));
+    $('anBar').value = s.result ? 1 : (s.analyzing ? 0.85 : 0.75 * s.scored / capTotal);
     if (s.result) {
       photos = await api('photos', '', id);
       if (id !== key) return;
       render(s.result);
       show('result');
+      requestAnimationFrame(updateArrows);
       return;
     }
     await wait(350);
@@ -245,7 +258,9 @@ async function waitForResult(id) {
 }
 
 function showAngle(yaw) {
-  const idx = Math.max(0, Math.min(16, Math.floor((spriteSignMult * yaw + 40) / 5 + 0.5)));
+  const hasYaw = yaw !== null && yaw !== undefined && Number.isFinite(Number(yaw));
+  const y = hasYaw ? Number(yaw) : 0;
+  const idx = Math.max(0, Math.min(16, Math.floor((spriteSignMult * y + 40) / 5 + 0.5)));
   const sheet = $('angleSheet');
   const head = $('head');
   const draw = () => {
@@ -257,7 +272,13 @@ function showAngle(yaw) {
   };
   if (sheet.complete && sheet.naturalWidth) draw();
   else sheet.onload = draw;
-  $('pointer').setAttribute('transform', 'rotate(' + Math.max(-40, Math.min(40, spriteSignMult * yaw)) + ' 180 250)');
+  const pointer = $('pointer');
+  if (!hasYaw) {
+    pointer.style.display = 'none';
+  } else {
+    pointer.style.display = '';
+    pointer.setAttribute('transform', 'rotate(' + Math.max(-35, Math.min(35, y)) + ' 180 250)');
+  }
 }
 
 function renderBars(containerId, xaiBlock) {
@@ -265,10 +286,19 @@ function renderBars(containerId, xaiBlock) {
   box.replaceChildren();
   const reasons = (xaiBlock && Array.isArray(xaiBlock.reasons)) ? xaiBlock.reasons : [];
   if (!reasons.length || xaiBlock.abstained) return;
-  const maxShare = Math.max(1, ...reasons.map(r => Number(r.share_pct || 0)));
-  reasons.slice().sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta)).forEach(r => {
+  const maxAbs = Math.max(1e-6, ...reasons.map(r => Math.abs(Number(r.delta || 0))));
+  const sorted = reasons.slice().sort((a, b) => {
+    const da = Number(a.delta || 0);
+    const db = Number(b.delta || 0);
+    const aPos = da > 0 ? 1 : 0;
+    const bPos = db > 0 ? 1 : 0;
+    if (aPos !== bPos) return bPos - aPos;
+    return Math.abs(db) - Math.abs(da);
+  });
+  sorted.forEach(r => {
+    const d = Number(r.delta || 0);
     const row = document.createElement('div');
-    row.className = 'xai-bar-row' + (r.active ? ' is-active' : '');
+    row.className = 'xai-bar-row' + (r.active && d > 0 ? ' is-active' : '') + (d < 0 ? ' is-negative' : '');
     const lbl = document.createElement('span');
     lbl.className = 'xai-bar-label';
     lbl.textContent = r.label_ko || r.region_id;
@@ -276,27 +306,36 @@ function renderBars(containerId, xaiBlock) {
     track.className = 'xai-bar-track';
     const fill = document.createElement('div');
     fill.className = 'xai-bar-fill';
-    fill.style.width = Math.max(2, (Number(r.share_pct || 0) / maxShare) * 100) + '%';
+    fill.style.width = Math.max(2, (Math.abs(d) / maxAbs) * 100) + '%';
     track.append(fill);
     const val = document.createElement('span');
     val.className = 'xai-bar-val';
-    val.textContent = Number(r.share_pct || 0).toFixed(0) + '%';
+    val.textContent = (d >= 0 ? '+' : '') + d.toFixed(3);
     row.append(lbl, track, val);
     box.append(row);
   });
 }
 
 function renderCurve(curve, optYaw) {
+  const card = document.querySelector('.curve-card');
   const svg = $('curveSvg');
   svg.replaceChildren();
-  if (!Array.isArray(curve) || curve.length < 2) return;
+  if (!Array.isArray(curve) || curve.length < 2) {
+    if (card) card.hidden = true;
+    return;
+  }
+  if (card) card.hidden = false;
   const W = 600, H = 180, padL = 42, padR = 24, padT = 18, padB = 34;
   const xs = curve.map(p => Number(p.yaw_deg));
   const ys = curve.map(p => Number(p.score));
   const xmin = Math.min(...xs), xmax = Math.max(...xs);
   const ymin = Math.min(...ys), ymax = Math.max(...ys);
+  const mid = 0.5 * (ymin + ymax);
+  const span = Math.max(ymax - ymin, 0.05);
+  const yLo = mid - 0.5 * span;
+  const yHi = mid + 0.5 * span;
   const sx = x => padL + ((x - xmin) / Math.max(1e-6, xmax - xmin)) * (W - padL - padR);
-  const sy = y => H - padB - ((y - ymin) / Math.max(1e-6, ymax - ymin)) * (H - padT - padB);
+  const sy = y => H - padB - ((y - yLo) / Math.max(1e-6, yHi - yLo)) * (H - padT - padB);
 
   const ns = 'http://www.w3.org/2000/svg';
   const el = (tag, attrs) => {
@@ -304,15 +343,19 @@ function renderCurve(curve, optYaw) {
     for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
     return node;
   };
-  svg.append(el('line', { x1: sx(0), x2: sx(0), y1: padT, y2: H - padB, stroke: '#c7d6d1', 'stroke-dasharray': '4 4' }));
+  if (xmin <= 0 && xmax >= 0) {
+    svg.append(el('line', { x1: sx(0), x2: sx(0), y1: padT, y2: H - padB, stroke: '#c7d6d1', 'stroke-dasharray': '4 4' }));
+  }
   const d = curve.map((p, i) => (i === 0 ? 'M' : 'L') + sx(p.yaw_deg).toFixed(1) + ' ' + sy(p.score).toFixed(1)).join(' ');
   svg.append(el('path', { d, fill: 'none', stroke: '#1d6f63', 'stroke-width': 3, 'stroke-linecap': 'round' }));
   if (optYaw !== null && optYaw !== undefined) {
     const best = curve.reduce((a, b) => Math.abs(b.yaw_deg - optYaw) < Math.abs(a.yaw_deg - optYaw) ? b : a);
     svg.append(el('circle', { cx: sx(best.yaw_deg), cy: sy(best.score), r: 6, fill: '#f66140', stroke: '#fff', 'stroke-width': 2 }));
   }
-  [xmin, 0, xmax].forEach(xv => {
-    if (xv < xmin - 1e-6 || xv > xmax + 1e-6) return;
+  const ticks = [xmin];
+  if (xmin < -1 && xmax > 1) ticks.push(0);
+  if (xmax - xmin > 1) ticks.push(xmax);
+  ticks.forEach(xv => {
     const t = el('text', { x: sx(xv), y: H - 10, 'text-anchor': 'middle', fill: '#4f6d66', 'font-size': 12 });
     t.textContent = fmtYaw(xv);
     svg.append(t);
@@ -321,10 +364,10 @@ function renderCurve(curve, optYaw) {
 
 function render(r) {
   if (r.sprite_sign_mult === 1 || r.sprite_sign_mult === -1) spriteSignMult = r.sprite_sign_mult;
-  recommendedYaw = r.optimal_yaw_deg !== null && r.optimal_yaw_deg !== undefined ? Number(r.optimal_yaw_deg) : 0;
+  recommendedYaw = (r.optimal_yaw_deg !== null && r.optimal_yaw_deg !== undefined) ? Number(r.optimal_yaw_deg) : null;
   const ex = r.explanation || {};
 
-  txt('headline', ex.headline || fmtYaw(recommendedYaw));
+  txt('headline', ex.headline || (recommendedYaw !== null ? fmtYaw(recommendedYaw) : '판정 보류'));
   const sideMap = {
     left: '왼얼사 우세',
     right: '오얼사 우세',
@@ -350,6 +393,9 @@ function render(r) {
   renderCurve(r.yaw_curve, recommendedYaw);
 
   sortedBucketKeys = Object.keys(photos).map(Number).sort((a, b) => a - b);
+  const nearestBucket = (recommendedYaw !== null && sortedBucketKeys.length)
+    ? sortedBucketKeys.reduce((a, b) => Math.abs(b - recommendedYaw) < Math.abs(a - recommendedYaw) ? b : a)
+    : null;
   $('strip').replaceChildren();
   const fbYaw = $('fbYaw');
   fbYaw.replaceChildren();
@@ -359,7 +405,7 @@ function render(r) {
     const tile = document.createElement('button');
     const im = new Image(); im.src = photos[String(b)]; im.alt = '';
     tile.append(im, fmtYaw(b));
-    if (Math.abs(b - recommendedYaw) <= 5) tile.setAttribute('aria-current', 'true');
+    if (nearestBucket !== null && b === nearestBucket) tile.setAttribute('aria-current', 'true');
     tile.onclick = () => openZoom(idx);
     $('strip').append(tile);
 
@@ -391,6 +437,7 @@ function updateArrows() {
   $('later').disabled = strip.scrollLeft + strip.clientWidth >= strip.scrollWidth - 1;
 }
 strip.onscroll = updateArrows;
+window.addEventListener('resize', updateArrows);
 $('earlier').onclick = () => strip.scrollBy({ left: -240, behavior: 'smooth' });
 $('later').onclick = () => strip.scrollBy({ left: 240, behavior: 'smooth' });
 
@@ -405,10 +452,11 @@ $('fbSend').onclick = async () => {
   const id = key;
   $('fbSend').disabled = true;
   try {
-    await api('feedback', JSON.stringify({
+    const fbRes = await api('feedback', JSON.stringify({
       user_satisfaction_1to5: chosenSat,
       user_selected_yaw_deg: $('fbYaw').value === '' ? null : Number($('fbYaw').value),
     }), id);
+    if (!fbRes || !fbRes.saved) throw Error('피드백을 저장하지 못했어요.');
     if (id === key) txt('fbStatus', '고마워요! 익명 수치만 기록했어요.');
   } catch (e) {
     if (id === key) { txt('fbStatus', e.message); $('fbSend').disabled = false; }

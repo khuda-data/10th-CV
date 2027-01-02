@@ -7,7 +7,6 @@ set "PYTHONPATH="
 set "PYTHONHOME="
 set "HF_HUB_OFFLINE="
 set "HF_HUB_DISABLE_TELEMETRY=1"
-set "TIMM_FUSED_ATTN=1"
 set "APP_PY=runtime\python.exe"
 if exist "%APP_PY%" goto launch
 set "APP_PY=.venv\Scripts\python.exe"
@@ -23,7 +22,7 @@ if exist "%LocalAppData%\Programs\Python\Python312\python.exe" (
     "%LocalAppData%\Programs\Python\Python312\python.exe" -m venv .venv
     goto checkenv
 )
-python -c "import sys; sys.exit(sys.version_info[:2] != (3,12))" >nul 2>&1
+python -c "import sys, struct; sys.exit(sys.version_info[:2] != (3,12) or struct.calcsize('P') != 8)" >nul 2>&1
 if errorlevel 1 goto missing
 python -m venv .venv
 :checkenv
@@ -31,7 +30,7 @@ if errorlevel 1 goto failed
 if not exist "%APP_PY%" goto failed
 
 :dependencies
-"%APP_PY%" -c "import sys; sys.exit(sys.version_info[:2] != (3,12))" || goto missing
+"%APP_PY%" -c "import sys, struct; sys.exit(sys.version_info[:2] != (3,12) or struct.calcsize('P') != 8)" || goto missing
 fc /b requirements.txt .venv\installed-windows.txt >nul 2>&1
 if not errorlevel 1 goto models
 echo 필요한 패키지를 설치합니다. 첫 실행에는 시간이 걸립니다.
@@ -44,7 +43,7 @@ echo 모델 파일을 확인합니다.
 
 :launch
 set "HF_HUB_OFFLINE=1"
-echo SelfiePreference v3 - Starting local service...
+echo SelfiePreference v4 - Starting local service...
 "%APP_PY%" -B -X utf8 -m src.v3_server %*
 if errorlevel 1 goto failed
 exit /b 0

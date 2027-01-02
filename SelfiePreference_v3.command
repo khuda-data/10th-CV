@@ -1,8 +1,8 @@
 #!/bin/bash
 set -eu
 cd "$(dirname "$0")"
-export PYTHONNOUSERSITE=1 HF_HUB_DISABLE_TELEMETRY=1 TIMM_FUSED_ATTN=1
-unset PYTHONPATH PYTHONHOME
+export PYTHONNOUSERSITE=1 HF_HUB_DISABLE_TELEMETRY=1
+unset PYTHONPATH PYTHONHOME HF_HUB_OFFLINE
 
 python=.venv/bin/python
 if [ ! -x "$python" ]; then
@@ -26,4 +26,4 @@ fi
 
 "$python" prepare_models.py
 export HF_HUB_OFFLINE=1
-exec "$python" -B -X utf8 -m src.v3_server
+exec "$python" -B -X utf8 -m src.v3_server "$@"

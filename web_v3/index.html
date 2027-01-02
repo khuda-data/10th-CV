@@ -63,7 +63,7 @@
       <h2 id="motion">카메라 준비 중</h2>
       <div id="lightPill" class="pill pill-neutral">조명 측정 대기</div>
       <p id="hint" role="status">카메라 권한을 허용해 주세요.</p>
-      <div id="ticks" class="ticks-7"></div>
+      <div id="ticks"></div>
       <div class="ends"><span>← 왼쪽 얼굴(-30°)</span><span>정면</span><span>오른쪽 얼굴(+30°) →</span></div>
       <p class="fine">정면(0°)과 양쪽 대칭 2쌍 이상을 모으면 바로 분석할 수 있어요. 7구간을 다 채우면 자동으로 분석을 시작해요.</p>
       <button id="go" class="primary" disabled>촬영 시작 <span>→</span></button>
@@ -98,7 +98,7 @@
         <g id="marks" stroke="#f7f7ef"></g>
         <g id="pointer" fill="#ff9061" stroke="#ff9061"><path d="M180 10V68" stroke-width="3"/><circle cx="180" cy="10" r="4"/></g>
         <g fill="#fffefa" text-anchor="middle" font-size="12">
-          <text x="36" y="100">오얼사 30°</text><text x="180" y="91">정면</text><text x="324" y="100">왼얼사 30°</text>
+          <text x="68" y="100">왼얼사 30°</text><text x="180" y="91">정면</text><text x="292" y="100">오얼사 30°</text>
         </g>
       </svg>
     </div>
@@ -147,7 +147,7 @@
       <select id="fbYaw" aria-label="선호 각도">
         <option value="">직접 고른 각도 (선택)</option>
       </select>
-      <button id="fbSend" class="reset" disabled>의견 남기기</button>
+      <button id="fbSend" disabled>의견 남기기</button>
       <span id="fbStatus" class="note"></span>
     </div>
   </article>
@@ -155,7 +155,7 @@
   <div class="resultTools">
     <details id="compare">
       <summary>설명은 어떻게 계산하나요?</summary>
-      <p>얼굴을 눈·눈썹, 코, 턱·하관, 얼굴 윤곽·피부톤 4개 영역으로 나눠 하나씩 가렸을 때 점수 차이가 얼마나 줄어드는지(개입 기반 기여도) 측정했어요.</p>
+      <p>얼굴을 눈·눈썹, 코, 턱·하관, 얼굴 윤곽·피부톤 4개 영역으로 나눠 하나씩 가렸을 때 점수 차이가 얼마나 변하는지(LOO 개입 기여도 Δ) 측정했어요. 양수(+)는 점수 차이에 도움이 된 부위, 음수(−)는 오히려 줄어든 방향을 뜻해요.</p>
       <p>조명 편차나 점수 차이가 오차 범위 이내이면 억지로 이유를 지어내지 않고 보류 사유를 그대로 알려드려요.</p>
     </details>
     <div class="actions"><button id="save" class="primary">결과 저장</button></div>

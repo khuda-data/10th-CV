@@ -20,7 +20,7 @@ TASK = Path(__file__).resolve().parents[1] / "data" / "face_landmarker.task"
 vision = mp.tasks.vision
 
 SWEEP_BUCKETS: tuple[int, ...] = (-30, -20, -10, 0, 10, 20, 30)
-BUCKET_TOL_DEG = 4.5
+BUCKET_TOL_DEG = 3.0
 MIN_SYMMETRIC_PAIRS = 2
 FRONT_YAW_DEG = 5.0
 
@@ -109,7 +109,7 @@ def inspect_frame(mesh, rgb: np.ndarray, *, lighting_threshold: float = 0.20) ->
         return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "hint": "카메라 반전 설정을 확인해 주세요", "yaw_sign_ok": False, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
     if int(lo.min()) < 1 or int(hi[0]) >= w or int(hi[1]) >= h:
         return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "hint": "얼굴 전체가 화면에 보이게 해 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
-    if int(hi[1] - lo[1]) < max(80, int(h * 0.24)):
+    if int(hi[0] - lo[0]) < 40 or int(hi[1] - lo[1]) < max(80, int(h * 0.24)):
         return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "hint": "카메라에 조금 더 가까이 와 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
     if abs(roll) > 13.0 or abs(pitch) > 19.0:
         return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "hint": "고개를 세우고 카메라를 눈높이에 맞춰 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
@@ -144,7 +144,7 @@ def inspect_frame(mesh, rgb: np.ndarray, *, lighting_threshold: float = 0.20) ->
 
 
 def _frame_quality_key(yaw_deg: float, bucket_deg: int, sharp: float) -> float:
-    return abs(float(yaw_deg) - float(bucket_deg)) - min(float(sharp), 300.0) / 300.0
+    return abs(float(yaw_deg) - float(bucket_deg)) - min(float(sharp), 300.0) / 1000.0
 
 
 class FreeSweepCollector:
@@ -165,6 +165,7 @@ class FreeSweepCollector:
         self.frames: dict[int, CaptureFrame] = {}
         self.front_lighting_samples: list[float] = []
         self.yaw_sign_mismatch = False
+        self._yaw_mismatch_streak = 0
         self.frame_id = 0
 
     def lighting_summary(self) -> tuple[float | None, bool]:
@@ -186,11 +187,20 @@ class FreeSweepCollector:
     def step(self, detector, mesh, rgb: np.ndarray, active: bool) -> dict:
         self.frame_id += 1
         info = inspect_frame(mesh, rgb, lighting_threshold=self.lighting_threshold)
-        if not info["yaw_sign_ok"]:
-            self.yaw_sign_mismatch = True
+        if active:
+            if (
+                not info["yaw_sign_ok"]
+                and info["yaw"] is not None
+                and abs(float(info["yaw"])) >= 12.0
+            ):
+                self._yaw_mismatch_streak += 1
+                if self._yaw_mismatch_streak >= 3:
+                    self.yaw_sign_mismatch = True
+            elif info["yaw_sign_ok"] and info["ok"]:
+                self._yaw_mismatch_streak = 0
 
         dl = info.get("delta_l_cheek")
-        if dl is not None:
+        if active and info["ok"] and dl is not None:
             self.front_lighting_samples.append(float(dl))
 
         updated_bucket = None
@@ -219,7 +229,11 @@ class FreeSweepCollector:
                         )
                         updated_bucket = best_b
 
-        med_dl, warn_dl = self.lighting_summary()
+        if not active and dl is not None:
+            rep_dl: float | None = round(float(dl), 4)
+            rep_warn = bool(abs(float(dl)) > self.lighting_threshold)
+        else:
+            rep_dl, rep_warn = self.lighting_summary()
         return {
             "yaw": None if info["yaw"] is None else round(float(info["yaw"]), 2),
             "pitch": None if info["pitch"] is None else round(float(info["pitch"]), 2),
@@ -231,7 +245,7 @@ class FreeSweepCollector:
             "total": len(self.buckets),
             "can_finish": self.can_finish(),
             "complete": self.is_complete(),
-            "lighting_imbalance": med_dl,
-            "lighting_warning": warn_dl,
-            "yaw_sign_ok": not self.yaw_sign_mismatch,
+            "lighting_imbalance": rep_dl,
+            "lighting_warning": rep_warn,
+            "yaw_sign_ok": bool(info["yaw_sign_ok"]) and (not self.yaw_sign_mismatch),
         }

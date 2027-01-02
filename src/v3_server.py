@@ -12,9 +12,9 @@ import webbrowser
 from base64 import b64encode
 
 try:
-    from src.v3_engine import ROOT, Session, V4Engine, create_models, cv2, encode_preview, np
+    from src.v3_engine import ROOT, Session, V4Engine, create_models, cv2, load_v4_manifest_meta, np
 except ImportError:
-    from v3_engine import ROOT, Session, V4Engine, create_models, cv2, encode_preview, np
+    from v3_engine import ROOT, Session, V4Engine, create_models, cv2, load_v4_manifest_meta, np
 
 assets = ROOT / "web_v3"
 angle_sheet = b"data:image/webp;base64," + b64encode((assets / "angles.webp").read_bytes())
@@ -56,12 +56,13 @@ def call(key: str, action: str, body: bytes):
         dispose()
         if det is None:
             det, mesh = create_models()
+        meta = engine.manifest if engine else load_v4_manifest_meta()
         current = Session(engine_hint=engine)
         current.key = key  # type: ignore[attr-defined]
         threading.Thread(target=work, args=(current,), daemon=True).start()
         return {
             "buckets": list(current.collector.buckets),
-            "sprite_sign_mult": engine.sprite_sign_mult if engine else -1,
+            "sprite_sign_mult": int(meta.get("preprocess", {}).get("sprite_sign_mult", -1)),
             "lighting_warn_threshold": current.collector.lighting_threshold,
             "artifact_id": current.artifact_id,
         }
@@ -76,27 +77,41 @@ def call(key: str, action: str, body: bytes):
         return {}
     if s.error:
         raise ValueError(s.error)
-    if action in ("preview", "frame"):
-        bgr = cv2.imdecode(np.frombuffer(body, np.uint8), cv2.IMREAD_COLOR)
-        if bgr is None:
-            raise ValueError("프레임을 읽지 못했어요.")
-        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        # MediaPipe runs outside session guard lock (serialized by media_lock)
-        with media_lock:
-            return s.frame(det, mesh, rgb, action == "frame")
     if action == "finish":
         s.trigger_finish()
         return s.status()
     if action == "status":
         return s.status()
     if action == "photos":
-        return {str(b): encode_preview(f.crop_rgb) for b, f in sorted(s.collector.frames.items())}
+        return s.photos_payload()
     if action == "feedback":
-        payload = json.loads(body.decode("utf-8"))
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as e:
+            raise ValueError("피드백 형식이 올바르지 않아요.") from e
         return s.submit_feedback(payload)
     if action == "save":
         return {"path": s.save()}
     raise ValueError("잘못된 요청입니다.")
+
+
+def call_frame(key: str, action: str, body: bytes):
+    """Handle preview/frame without holding guard across JPEG decode and MediaPipe."""
+    with guard:
+        s = current
+        if s is None or getattr(s, "key", None) != key or s.closed.is_set():
+            raise ValueError("세션이 종료됐어요. 처음부터 다시 시작해 주세요.")
+        if s.error:
+            raise ValueError(s.error)
+        s.last = time.monotonic()
+    bgr = cv2.imdecode(np.frombuffer(body, np.uint8), cv2.IMREAD_COLOR)
+    if bgr is None:
+        raise ValueError("프레임을 읽지 못했어요.")
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    with media_lock:
+        if s.closed.is_set() or det is None or mesh is None:
+            raise ValueError("세션이 종료됐어요. 처음부터 다시 시작해 주세요.")
+        return s.frame(det, mesh, rgb, action == "frame")
 
 
 class Handler(http.BaseHTTPRequestHandler):
@@ -152,7 +167,7 @@ class Handler(http.BaseHTTPRequestHandler):
             body = self.rfile.read(n)
             action = self.path[1:]
             if action in ("preview", "frame"):
-                result = call(self.headers["X-Tab"], action, body)
+                result = call_frame(self.headers["X-Tab"], action, body)
             else:
                 with guard:
                     result = call(self.headers["X-Tab"], action, body)
@@ -184,6 +199,7 @@ def serve() -> None:
     finally:
         with guard:
             dispose()
+        with media_lock:
             if det is not None:
                 det.close()
             if mesh is not None:

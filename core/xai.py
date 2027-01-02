@@ -182,6 +182,9 @@ def _format_xai(
 ) -> dict[str, Any]:
     if abs(contrast_margin) < margin_threshold:
         return _abstain_obj("margin_below_noise")
+    v_full = shapley_out.get("v_full")
+    if v_full is not None and float(v_full) <= 0.0:
+        return _abstain_obj("margin_below_noise")
     reasons = []
     for r in region_ids:
         val = float(shapley_out["phi"][r])
@@ -260,6 +263,7 @@ def evaluate_decision_and_xai(
         sigma_deg=float(calibration["gaussian_sigma_deg"]),
         yaw_range=(float(yaw_range[0]), float(yaw_range[1])),
     )
+    obs_x = np.array(sorted(float(x) for x in bucket_scores.keys()), dtype=np.float64)
     grid, smooth = sm["grid"], sm["smooth"]
     gmin, gmax = float(grid.min()), float(grid.max())
     opt_yaw = sm["optimal_yaw_deg"]
@@ -276,7 +280,7 @@ def evaluate_decision_and_xai(
 
     # Helper for independent angle_xai (priorities 5, 7, 8)
     zero_idx = int(np.argmin(np.abs(grid)))
-    has_zero = abs(float(grid[zero_idx])) <= front_yaw
+    has_zero = bool(np.min(np.abs(obs_x)) <= front_yaw)
     angle_margin = float(opt_score - smooth[zero_idx]) if has_zero else 0.0
     if angle_mask_underflow:
         angle_xai = _abstain_obj("mask_underflow")
@@ -296,13 +300,23 @@ def evaluate_decision_and_xai(
             region_ids=region_ids,
         )
 
-    # Priority 4: pose_mismatch or missing mirror bucket
+    # Priority 4: pose_mismatch or missing mirror bucket (checked against observed buckets)
     abs_opt = abs(opt_yaw)
+    if abs_opt <= front_yaw:
+        return _pack(
+            "symmetric_within_noise", False, 0.0, opt_yaw, bands, sm["curve"],
+            _abstain_obj("side_symmetric"), angle_xai,
+        )
     pos_idx = int(np.argmin(np.abs(grid - abs_opt)))
     neg_idx = int(np.argmin(np.abs(grid - (-abs_opt))))
-    mirror_missing = abs_opt > front_yaw and (
-        abs(float(grid[pos_idx]) - abs_opt) > max_pair_pose_err_deg
-        or abs(float(grid[neg_idx]) + abs_opt) > max_pair_pose_err_deg
+    pos_obs = obs_x[obs_x > 0.0]
+    neg_obs = obs_x[obs_x < 0.0]
+    mirror_support_tol = max(float(max_pair_pose_err_deg), 6.5)
+    mirror_missing = (
+        len(pos_obs) == 0
+        or len(neg_obs) == 0
+        or float(np.min(np.abs(pos_obs - abs_opt))) > mirror_support_tol
+        or float(np.min(np.abs(neg_obs + abs_opt))) > mirror_support_tol
     )
     if (
         side_pair_missing
@@ -393,34 +407,46 @@ def _band_label_ko(bands: list[list[float]]) -> str:
         return ""
     parts = []
     for lo, hi in bands:
-        lo_s = f"{abs(lo):.0f}°" if abs(lo) > 0.5 else "정면"
-        hi_s = f"{abs(hi):.0f}°" if abs(hi) > 0.5 else "정면"
-        if lo < 0 and hi <= 0:
-            parts.append(f"왼쪽 {min(abs(lo), abs(hi)):.0f}°~{max(abs(lo), abs(hi)):.0f}°")
-        elif lo >= 0 and hi > 0:
-            parts.append(f"오른쪽 {lo:.0f}°~{hi:.0f}°")
+        lo_f, hi_f = float(lo), float(hi)
+        if abs(lo_f) <= 0.5 and abs(hi_f) <= 0.5:
+            parts.append("정면(0°)")
+        elif abs(lo_f - hi_f) <= 0.5:
+            parts.append(_yaw_label_ko(lo_f))
+        elif lo_f < 0 and hi_f <= 0:
+            if abs(hi_f) <= 0.5:
+                parts.append(f"정면~왼쪽 {abs(lo_f):.0f}°")
+            else:
+                parts.append(f"왼쪽 {abs(hi_f):.0f}°~{abs(lo_f):.0f}°")
+        elif lo_f >= 0 and hi_f > 0:
+            if abs(lo_f) <= 0.5:
+                parts.append(f"정면~오른쪽 {hi_f:.0f}°")
+            else:
+                parts.append(f"오른쪽 {lo_f:.0f}°~{hi_f:.0f}°")
         else:
-            parts.append(f"{lo_s}~{hi_s}")
+            parts.append(f"왼쪽 {abs(lo_f):.0f}°~오른쪽 {hi_f:.0f}°")
     return ", ".join(parts)
 
 
 def _enrich_reasons_ko(xai_block: dict[str, Any]) -> list[dict[str, Any]]:
     reasons = xai_block.get("reasons") or []
-    denom = sum(abs(float(r.get("delta", 0.0))) for r in reasons)
     enriched = []
     for r in reasons:
         rid = str(r.get("region_id", ""))
         d = float(r.get("delta", 0.0))
-        share = round((abs(d) / denom) * 100.0, 1) if denom > 1e-12 else 0.0
         item = dict(r)
+        item.pop("share_pct", None)
         item["label_ko"] = REGION_LABELS_KO.get(rid, rid)
-        item["share_pct"] = share
+        item["direction"] = "positive" if d > 0.0 else ("negative" if d < 0.0 else "neutral")
         enriched.append(item)
     xai_block["reasons"] = enriched
     return enriched
 
 
 def _abstain_msg_ko(reason: str | None, scope: str) -> str:
+    if reason == "margin_below_noise":
+        if scope == "좌우":
+            return "좌우 얼굴 점수 차이가 조명·자세 오차 범위 이내여서 특정 부위 우세를 단정하지 않았어요."
+        return "정면(0°) 대비 점수 차이가 조명·자세 오차 범위 이내여서 특정 부위 우세를 단정하지 않았어요."
     msgs = {
         "yaw_sign_mismatch": "머리 회전 방향과 랜드마크 좌표가 일치하지 않아 판정과 설명을 중단했어요. 카메라 반전 설정을 확인해 주세요.",
         "landmark_missing": "얼굴 랜드마크가 충분히 인식되지 않아 부위별 설명을 만들 수 없었어요. 정면에서 다시 촬영해 주세요.",
@@ -428,7 +454,6 @@ def _abstain_msg_ko(reason: str | None, scope: str) -> str:
         "pose_mismatch": "대칭되는 반대 각도 프레임이 부족하거나 각도 차이가 커서 좌우 비교 설명을 보류했어요.",
         "mask_underflow": "회전 각도에서 일부 얼굴 부위가 충분히 보이지 않아 부위별 설명을 보류했어요.",
         "side_symmetric": "좌우 얼굴 점수 차이가 오차 범위 이내여서 어느 한쪽 우세 부위를 단정하지 않았어요.",
-        "margin_below_noise": "정면(0°) 대비 점수 차이가 조명·자세 오차 범위 이내여서 특정 부위 우세를 단정하지 않았어요.",
     }
     tpl = msgs.get(reason or "", "근거 수치가 충분하지 않아 {scope} 설명을 보류했어요.")
     return tpl.format(scope=scope)
@@ -441,6 +466,7 @@ def build_korean_explanation(
     geom_front: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Build grounded Korean natural-language explanations strictly from numerical XAI deltas."""
+    del geom_opt, geom_front  # Retained for API compatibility; geometric weights are 0 in v4.
     side = str(decision.get("better_side", "abstained"))
     opt_yaw = decision.get("optimal_yaw_deg")
     bands = decision.get("recommended_bands") or []
@@ -454,7 +480,12 @@ def build_korean_explanation(
     # Headline
     if side == "abstained":
         if decision.get("lighting_warning"):
-            headline = f"조명 편차로 좌우 판정을 보류했어요 (참고: {_yaw_label_ko(opt_yaw)})"
+            if opt_yaw is not None:
+                headline = f"조명 편차로 좌우 판정을 보류했어요 (참고: {_yaw_label_ko(opt_yaw)})"
+            else:
+                headline = "조명 편차로 판정을 보류했어요"
+        elif opt_yaw is not None:
+            headline = f"{_yaw_label_ko(opt_yaw)} 추천 (좌우 비교 보류)"
         else:
             headline = "측정 조건 부족으로 판정을 보류했어요"
     elif side == "symmetric_within_noise":
@@ -472,34 +503,34 @@ def build_korean_explanation(
 
     # Angle explanation: x(theta*) vs x(0°)
     if angle_xai.get("abstained"):
-        if opt_yaw is not None and abs(float(opt_yaw)) <= 5.0:
+        if (
+            angle_xai.get("abstention_reason") == "margin_below_noise"
+            and opt_yaw is not None
+            and abs(float(opt_yaw)) <= 5.0
+        ):
             angle_text = "정면(0°) 근처가 가장 높은 점수를 기록해 측면 회전 이득이 크지 않았어요."
         else:
             angle_text = _abstain_msg_ko(angle_xai.get("abstention_reason"), "각도")
     else:
-        active = sorted(
-            [r for r in angle_reasons if r.get("active")],
-            key=lambda r: abs(float(r.get("delta", 0.0))),
+        pos_active = sorted(
+            [r for r in angle_reasons if r.get("active") and float(r.get("delta", 0.0)) > 0.0],
+            key=lambda r: float(r.get("delta", 0.0)),
             reverse=True,
         )
-        if not active:
+        if not pos_active:
             angle_text = (
                 f"정면(0°)보다 {_yaw_label_ko(opt_yaw)}"
                 + (f"(추천 구간: {band_str})" if band_str else "")
-                + " 점수가 높았으나, 개별 부위 기여도가 노이즈 기준 이하라 단일 원인으로 단정하지 않았어요."
+                + " 점수가 높았으나, 개별 부위의 긍정 기여가 노이즈 기준 이하라 단일 원인으로 단정하지 않았어요."
             )
         else:
-            top = active[:2]
-            top_desc = "과 ".join(f"{r['label_ko']}({r['share_pct']:.0f}%)" for r in top) if len(top) == 2 else f"{top[0]['label_ko']}({top[0]['share_pct']:.0f}%)"
+            top = pos_active[:2]
+            top_desc = "과 ".join(r["label_ko"] for r in top) if len(top) == 2 else top[0]["label_ko"]
             angle_text = (
                 f"정면(0°)보다 {_yaw_label_ko(opt_yaw)}"
                 + (f"(추천 구간: {band_str})" if band_str else "")
-                + f"에서 가장 높은 점수를 얻었어요. {top_desc} 영역을 가렸을 때 각도 이득이 가장 크게 줄어들어, 해당 부위가 이 각도에서 가장 유리하게 작용했어요."
+                + f"에서 가장 높은 점수를 얻었어요. 이 각도 구간의 기본 선호도에 더해, 이 사진에서는 {top_desc} 영역이 각도 이득에 가장 크게 도움이 됐어요."
             )
-            if geom_opt and geom_front and abs(float(geom_opt.get("jaw_taper_ratio", 0.0)) - float(geom_front.get("jaw_taper_ratio", 0.0))) >= 0.02:
-                diff_pct = (float(geom_opt["jaw_taper_ratio"]) - float(geom_front["jaw_taper_ratio"])) * 100.0
-                direction = "더 갸름한" if diff_pct < 0 else "더 안정적인"
-                angle_text += f" (정면 대비 턱선 비율 변화 {diff_pct:+.1f}%, {direction} 윤곽)"
 
     # Side explanation: x(theta*) vs flip(x(-theta*))
     if side_xai.get("abstained"):
@@ -507,21 +538,21 @@ def build_korean_explanation(
     else:
         win_kr = "왼쪽 얼굴(왼얼사)" if side == "left" else "오른쪽 얼굴(오얼사)"
         lose_kr = "오른쪽" if side == "left" else "왼쪽"
-        active_s = sorted(
-            [r for r in side_reasons if r.get("active")],
-            key=lambda r: abs(float(r.get("delta", 0.0))),
+        pos_active_s = sorted(
+            [r for r in side_reasons if r.get("active") and float(r.get("delta", 0.0)) > 0.0],
+            key=lambda r: float(r.get("delta", 0.0)),
             reverse=True,
         )
-        if not active_s:
+        if not pos_active_s:
             side_text = (
-                f"{win_kr} 점수가 {lose_kr}보다 높았지만, 개별 부위 기여도가 노이즈 기준 이하라 특정 부위로 단정하지 않았어요."
+                f"{win_kr} 점수가 {lose_kr}보다 높았지만, 개별 부위의 긍정 기여가 노이즈 기준 이하라 특정 부위로 단정하지 않았어요."
             )
         else:
-            top = active_s[:2]
-            top_desc = "과 ".join(f"{r['label_ko']}({r['share_pct']:.0f}%)" for r in top) if len(top) == 2 else f"{top[0]['label_ko']}({top[0]['share_pct']:.0f}%)"
+            top = pos_active_s[:2]
+            top_desc = "과 ".join(r["label_ko"] for r in top) if len(top) == 2 else top[0]["label_ko"]
             side_text = (
                 f"같은 각도의 {lose_kr} 얼굴과 비교했을 때 {win_kr}이 우세했어요. "
-                f"{top_desc} 영역을 가렸을 때 점수 차이가 가장 크게 줄어들어, 두드러진 근거로 작용했어요."
+                f"{top_desc} 영역을 가렸을 때 점수 차이가 가장 크게 줄어들어, 핵심 근거로 작용했어요."
             )
 
     out = {"headline": headline, "angle_text": angle_text, "side_text": side_text}

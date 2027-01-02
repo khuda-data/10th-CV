@@ -667,8 +667,13 @@ class XaiAndFeedbackTests(unittest.TestCase):
         self.assertIn("오얼사", ex["headline"])
         self.assertIn("턱·하관", ex["angle_text"])
         self.assertIn("눈·눈썹", ex["side_text"])
+        self.assertNotIn("%", ex["angle_text"])
+        self.assertNotIn("%", ex["side_text"])
+        self.assertNotIn("턱선 비율", ex["angle_text"])
         self.assertEqual(len(dec["xai"]["angle_xai"]["reasons"]), 4)
-        self.assertAlmostEqual(sum(r["share_pct"] for r in dec["xai"]["angle_xai"]["reasons"]), 100.0, delta=0.5)
+        for r in dec["xai"]["angle_xai"]["reasons"]:
+            self.assertNotIn("share_pct", r)
+            self.assertIn(r["direction"], ("positive", "negative", "neutral"))
 
         # Lighting abstention produces honest Korean abstention message
         dec_l = evaluate_decision_and_xai(
@@ -678,6 +683,180 @@ class XaiAndFeedbackTests(unittest.TestCase):
         ex_l = build_korean_explanation(dec_l)
         self.assertIn("조명", ex_l["headline"])
         self.assertIn("보류", ex_l["side_text"])
+
+    def test_audit_regression_pdf_and_ml_fixes(self):
+        from core.artifact import _validate_manifest
+        from core.pose import check_yaw_sign_anatomical
+        from core.xai import _band_label_ko
+        from src.capture import CaptureFrame
+        from src.v3_engine import Session, V4Engine
+
+        cal = _sample_manifest()["calibration"]
+        cal["sigma_phi"] = {"eyes_brows": 0.04, "nose": 0.025, "jaw_lower": 0.045, "skin_global": 0.04}
+        scores = {-30.0: 0.1, -20.0: 0.2, -10.0: 0.3, 0.0: 0.1, 10.0: 0.5, 20.0: 1.0, 30.0: 0.4}
+
+        # PDF #1: negative delta (-0.20) must NOT be described as helpful ("유리/도움")
+        sh_neg = lambda: {
+            "phi": {"eyes_brows": -0.20, "nose": 0.03, "jaw_lower": 0.15, "skin_global": 0.10},
+            "v_full": 0.40,
+            "canvas_residual": 0.0,
+        }
+        dec_neg = evaluate_decision_and_xai(
+            session_id="s_neg", artifact_id="a", xai_method="pixel_occlusion_4region",
+            calibration=cal, bucket_scores=scores, side_shapley_fn=sh_neg, angle_shapley_fn=sh_neg,
+        )
+        ex_neg = build_korean_explanation(
+            dec_neg,
+            geom_opt={"jaw_taper_ratio": 0.60},
+            geom_front={"jaw_taper_ratio": 0.70},
+        )
+        self.assertNotIn("눈·눈썹", ex_neg["angle_text"])
+        self.assertNotIn("눈·눈썹", ex_neg["side_text"])
+        self.assertIn("턱·하관", ex_neg["angle_text"])
+        self.assertIn("턱·하관", ex_neg["side_text"])
+        # PDF #3: unfaithful jaw_taper_ratio text removed even when geom differs by 10%
+        self.assertNotIn("턱선 비율", ex_neg["angle_text"])
+        # PDF #4: no percentage normalization anywhere
+        self.assertNotIn("%", ex_neg["angle_text"])
+        self.assertNotIn("%", ex_neg["side_text"])
+
+        # PDF #2: headline preserves opt_yaw when side is abstained (e.g. pose_mismatch)
+        dec_pm = evaluate_decision_and_xai(
+            session_id="s_pm", artifact_id="a", xai_method="pixel_occlusion_4region",
+            calibration=cal, bucket_scores=scores, matched_pair_pose_err_deg=5.0,
+        )
+        ex_pm = build_korean_explanation(dec_pm)
+        self.assertEqual(dec_pm["better_side"], "abstained")
+        self.assertIn("오른쪽 얼굴", ex_pm["headline"])
+        self.assertIn("보류", ex_pm["headline"])
+
+        # Audit ML #1: raw v_full <= 0 abstains XAI
+        sh_zero = lambda: {
+            "phi": {"eyes_brows": 0.20, "nose": 0.0, "jaw_lower": -0.25, "skin_global": 0.0},
+            "v_full": -0.05,
+            "canvas_residual": 0.0,
+        }
+        dec_vneg = evaluate_decision_and_xai(
+            session_id="s_vneg", artifact_id="a", xai_method="pixel_occlusion_4region",
+            calibration=cal, bucket_scores=scores, side_shapley_fn=sh_zero, angle_shapley_fn=sh_zero,
+        )
+        self.assertTrue(dec_vneg["xai"]["side_xai"]["abstained"])
+        self.assertTrue(dec_vneg["xai"]["angle_xai"]["abstained"])
+
+        # Audit ML #2: 0 < |opt_yaw| <= front_yaw stays symmetric_within_noise (never self-compares)
+        sc_front = {-30.0: 0.0, -20.0: 0.0, -10.0: 0.0, 0.0: 1.0, 10.0: 0.8, 20.0: 0.2, 30.0: 0.0}
+        dec_front = evaluate_decision_and_xai(
+            session_id="s_fr", artifact_id="a", xai_method="pixel_occlusion_4region",
+            calibration=cal, bucket_scores=sc_front,
+        )
+        self.assertEqual(dec_front["better_side"], "symmetric_within_noise")
+        self.assertTrue(dec_front["xai"]["side_xai"]["abstained"])
+
+        # Audit ML #3: missing interior mirror bucket (-20) triggers pose_mismatch
+        sc_miss = {-30.0: 0.1, -10.0: 0.2, 0.0: 0.1, 10.0: 0.3, 20.0: 1.0, 30.0: 0.4}
+        dec_miss = evaluate_decision_and_xai(
+            session_id="s_ms", artifact_id="a", xai_method="pixel_occlusion_4region",
+            calibration=cal, bucket_scores=sc_miss,
+        )
+        self.assertEqual(dec_miss["better_side"], "abstained")
+        self.assertEqual(dec_miss["xai"]["side_xai"]["abstention_reason"], "pose_mismatch")
+
+        # Audit ML #4: roll-compensated anatomical yaw sign check (|roll|=12°, yaw=+11°)
+        lm = _symmetric_landmarks(size=224.0, nose_dx=4.2)
+        eye_mid = np.array([112.0, 90.0])
+        theta = np.deg2rad(12.0)
+        rot = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]])
+        lm_rot = (lm - eye_mid) @ rot.T + eye_mid
+        self.assertTrue(check_yaw_sign_anatomical(11.0, lm_rot))
+        self.assertFalse(check_yaw_sign_anatomical(-11.0, lm_rot))
+
+        # Audit ML #7: margin_below_noise side message talks about left/right, not frontal 0°
+        cal_s = dict(cal)
+        cal_s["side_abstain_k"] = 0.5
+        cal_s["xai_abstain_k"] = 1.0
+        cal_s["sigma_side"] = 0.2
+        sc_mid = {-30.0: 0.1, -20.0: 0.82, -10.0: 0.3, 0.0: 0.1, 10.0: 0.4, 20.0: 1.0, 30.0: 0.4}
+        dec_mid = evaluate_decision_and_xai(
+            session_id="s_mid", artifact_id="a", xai_method="pixel_occlusion_4region",
+            calibration=cal_s, bucket_scores=sc_mid,
+        )
+        ex_mid = build_korean_explanation(dec_mid)
+        if dec_mid["better_side"] == "right" and dec_mid["xai"]["side_xai"]["abstention_reason"] == "margin_below_noise":
+            self.assertIn("좌우", ex_mid["side_text"])
+            self.assertNotIn("정면(0°)", ex_mid["side_text"])
+
+        # Audit ML #8: zero-crossing band keeps left/right labels
+        self.assertEqual(_band_label_ko([[-8.0, 8.0]]), "왼쪽 8°~오른쪽 8°")
+        self.assertEqual(_band_label_ko([[0.0, 0.0]]), "정면(0°)")
+        self.assertEqual(_band_label_ko([[-15.0, -5.0]]), "왼쪽 5°~15°")
+
+        # Audit ML #9: lighting_uneven at |opt_yaw| <= 5° is NOT masked
+        dec_l0 = evaluate_decision_and_xai(
+            session_id="s_l0", artifact_id="a", xai_method="pixel_occlusion_4region",
+            calibration=cal, bucket_scores=sc_front, lighting_imbalance=0.35,
+        )
+        ex_l0 = build_korean_explanation(dec_l0)
+        self.assertIn("조명", ex_l0["angle_text"])
+
+        # Audit ML #15: pixel_occlusion_4region manifest requires skin_global in sigma_phi
+        bad_m = _sample_manifest()
+        bad_m["xai"]["method"] = "pixel_occlusion_4region"
+        with self.assertRaises(ValueError):
+            _validate_manifest(bad_m)
+
+        # Audit App #12 & ML #12: submit_feedback rejects bool/non-dict & save() handles empty frames
+        sess = Session(session_id="s_fb")
+        sess.result = dec_neg
+        with self.assertRaises(ValueError):
+            sess.submit_feedback(["not-a-dict"])
+        with self.assertRaises(ValueError):
+            sess.submit_feedback({"user_satisfaction_1to5": True})
+        with self.assertRaises(ValueError):
+            sess.submit_feedback({"user_satisfaction_1to5": 3.5})
+        tmp_saved = Path(sess.save())
+        try:
+            self.assertTrue((tmp_saved / "scores_v4.csv").is_file())
+            self.assertTrue((tmp_saved / "summary_v4.json").is_file())
+        finally:
+            shutil.rmtree(tmp_saved, ignore_errors=True)
+
+        # Audit PDF #2 + ML #1: Session._run_final_analysis uses opt_yaw pair only (ignores ±30° error)
+        # AND orders side_shapley_fn by smoothed better_side even when raw scores[-20] > scores[+20].
+        raw_map = {-30: 0.1, -20: 0.90, -10: 0.1, 0: 0.1, 10: 0.85, 20: 0.88, 30: 0.85}
+        yaw_map = {-30: -28.0, -20: -20.0, -10: -10.0, 0: 0.0, 10: 10.0, 20: 20.0, 30: 33.0}
+        seen_side_order = []
+
+        class StubEngine:
+            manifest = {
+                "artifact_id": "stub",
+                "xai": {"method": "pixel_occlusion_4region"},
+                "calibration": cal,
+            }
+            sprite_sign_mult = -1
+            max_pair_pose_err_deg = 4.0
+
+            def score_frame(self, fr):
+                return float(raw_map[fr.bucket_deg]), {"jaw_taper_ratio": 0.65}, np.array(False)
+
+            def compute_4slot_contrast_xai(self, fa, ga, fb, gb):
+                seen_side_order.append((fa.bucket_deg, fb.bucket_deg))
+                return {
+                    "phi": {"eyes_brows": 0.05, "nose": 0.01, "jaw_lower": 0.15, "skin_global": 0.02},
+                    "v_full": 0.25,
+                    "canvas_residual": 0.0,
+                }
+
+        s_eng = Session(session_id="s_eng")
+        dummy_img = np.zeros((224, 224, 3), dtype=np.uint8)
+        dummy_lm = _symmetric_landmarks(224.0)
+        for b, y in yaw_map.items():
+            s_eng.collector.frames[b] = CaptureFrame(b, y, 0.0, 0.0, 50.0, dummy_img, dummy_lm, 0.02, b + 100)
+        out_eng = s_eng._run_final_analysis(StubEngine())
+        self.assertEqual(out_eng["better_side"], "right")
+        self.assertIn("bucket_scores", out_eng)
+        self.assertIn("sprite_sign_mult", out_eng)
+        # angle_shapley_fn runs first (opt=20, front=0), side_shapley_fn second (winner=+20, loser=-20)
+        self.assertEqual(seen_side_order, [(20, 0), (20, -20)])
 
     def test_freesweep_collector_and_server_smoke(self):
         import urllib.error

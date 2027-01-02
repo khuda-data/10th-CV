@@ -41,21 +41,27 @@ def legacy_to_canonical_yaw(yaw_legacy: float) -> float:
 
 
 def check_yaw_sign_anatomical(yaw_deg: float, landmarks_px: np.ndarray) -> bool:
-    """Verify canonical yaw sign matches nose displacement vs eye midpoint on an unmirrored frame.
+    """Verify canonical yaw sign matches nose displacement projected onto inter-ocular axis.
 
-    When user exposes their LEFT cheek (yaw_deg < 0), their nose shifts toward image left
-    (nose_x < eye_mid_x). Returns True when |yaw_deg| < 10 deg or dx is near zero.
+    Projects (nose_tip - eye_mid) onto the unit vector from user's right eye (viewer left)
+    to user's left eye (viewer right), compensating for in-plane head roll.
+    Returns True when |yaw_deg| < 10 deg or projected offset is near zero.
     """
     if abs(float(yaw_deg)) < 10.0:
         return True
     pts = np.asarray(landmarks_px, dtype=np.float64)[:, :2]
-    eye_r_x = float(pts[list(RIGHT_EYE_CORNERS), 0].mean())
-    eye_l_x = float(pts[list(LEFT_EYE_CORNERS), 0].mean())
-    eye_mid_x = 0.5 * (eye_r_x + eye_l_x)
-    dx = float(pts[NOSE_TIP_IDX, 0]) - eye_mid_x
-    if abs(dx) < 1e-3:
+    eye_r = pts[list(RIGHT_EYE_CORNERS)].mean(axis=0)
+    eye_l = pts[list(LEFT_EYE_CORNERS)].mean(axis=0)
+    eye_vec = eye_l - eye_r
+    inter_ocular = float(np.linalg.norm(eye_vec))
+    if inter_ocular < 1e-3:
         return True
-    return bool((yaw_deg < 0.0) == (dx < 0.0))
+    u = eye_vec / inter_ocular
+    eye_mid = 0.5 * (eye_r + eye_l)
+    dx_proj = float(np.dot(pts[NOSE_TIP_IDX] - eye_mid, u))
+    if abs(dx_proj) < 0.02 * inter_ocular:
+        return True
+    return bool((yaw_deg < 0.0) == (dx_proj < 0.0))
 
 
 def yaw_to_sprite_index(yaw_deg: float, sign_mult: int = -1) -> int:

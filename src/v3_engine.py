@@ -17,21 +17,41 @@ import numpy as np
 try:
     from core.artifact import load_bundle
     from core.feedback import append_feedback
-    from core.geometry import extract_geom_features
-    from core.masks import compute_region_patch_masks
-    from core.model import FrozenDinov2PatchBackbone, UnifiedScorer, occlude_pixels
+    from core.geometry import extract_geom_features, flip_geom_features
+    from core.masks import REGION_IDS, compute_region_patch_masks
+    from core.model import FrozenDinov2PatchBackbone, UnifiedScorer, compute_4slot_pixel_masks, occlude_pixels
     from core.xai import SLOTS_4, build_korean_explanation, evaluate_decision_and_xai, loo_4slot
     from src.capture import CaptureFrame, FreeSweepCollector, SWEEP_BUCKETS, create_models
 except ImportError:  # pragma: no cover
     from ..core.artifact import load_bundle
     from ..core.feedback import append_feedback
-    from ..core.geometry import extract_geom_features
-    from ..core.masks import compute_region_patch_masks
-    from ..core.model import FrozenDinov2PatchBackbone, UnifiedScorer, occlude_pixels
+    from ..core.geometry import extract_geom_features, flip_geom_features
+    from ..core.masks import REGION_IDS, compute_region_patch_masks
+    from ..core.model import FrozenDinov2PatchBackbone, UnifiedScorer, compute_4slot_pixel_masks, occlude_pixels
     from ..core.xai import SLOTS_4, build_korean_explanation, evaluate_decision_and_xai, loo_4slot
     from capture import CaptureFrame, FreeSweepCollector, SWEEP_BUCKETS, create_models
 
 ROOT = Path(__file__).resolve().parents[1]
+CSV_FIELDNAMES = (
+    "bucket_deg",
+    "measured_yaw_deg",
+    "pitch_deg",
+    "roll_deg",
+    "sharpness",
+    "delta_l_cheek",
+    "score_sym",
+)
+
+
+def load_v4_manifest_meta(bundle_dir: Path | None = None) -> dict[str, Any]:
+    """Read weights/v4/manifest.json synchronously without loading PyTorch or DINOv2."""
+    path = (bundle_dir or (ROOT / "weights" / "v4")) / "manifest.json"
+    if not path.is_file():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
 
 
 def encode_preview(tile: np.ndarray) -> str:
@@ -46,9 +66,11 @@ class V4Engine:
         bdir = bundle_dir or (ROOT / "weights" / "v4")
         mdir = model_dir or (ROOT / "data" / "dinov2-base")
         st_path = mdir / "model.safetensors"
-        self.manifest, self.weights = load_bundle(
-            bdir, dinov2_safetensors_path=st_path if st_path.is_file() else None
-        )
+        if not st_path.is_file():
+            raise FileNotFoundError(
+                f"Missing DINOv2 weights: {st_path}. Run 'python prepare_models.py' first."
+            )
+        self.manifest, self.weights = load_bundle(bdir, dinov2_safetensors_path=st_path)
         bb_cfg = self.manifest["backbone"]
         self.backbone = FrozenDinov2PatchBackbone(
             mdir,
@@ -73,7 +95,13 @@ class V4Engine:
             min_patch_weight=float(self.manifest["regions"].get("min_patch_weight", 0.5)),
         )
         dm = mask_out["discrete_masks"]
-        underflow = bool(mask_out["underflow_regions"])
+        if self.manifest["xai"].get("method") == "pixel_occlusion_4region":
+            h, w = frame.crop_rgb.shape[:2]
+            slot_masks = compute_4slot_pixel_masks(frame.lm_crop_px, h, w)
+            min_px = 16
+            underflow = any(int(slot_masks[s].sum()) < min_px for s in SLOTS_4)
+        else:
+            underflow = bool(mask_out["underflow_regions"])
         score = self.scorer.score_sym(frame.crop_rgb, dm, frame.yaw_deg, geom)
         return float(score), geom, np.array(underflow, dtype=bool)
 
@@ -86,14 +114,14 @@ class V4Engine:
             crops.append(oc)
             crops.append(np.ascontiguousarray(oc[:, ::-1, :]))
         feats = self.backbone.encode_batch(crops)
-        from core.geometry import flip_geom_features
         geom_f = flip_geom_features(geom)
 
         out: dict[str, float] = {}
         keys = ("full",) + SLOTS_4
         for idx, k in enumerate(keys):
-            s_o = self.scorer.score_from_feat(feats[2 * idx], frame.yaw_deg, geom)
-            s_f = self.scorer.score_from_feat(feats[2 * idx + 1], -frame.yaw_deg, geom_f)
+            dropped = (k,) if k in REGION_IDS else ()
+            s_o = self.scorer.score_from_feat(feats[2 * idx], frame.yaw_deg, geom, dropped_regions=dropped)
+            s_f = self.scorer.score_from_feat(feats[2 * idx + 1], -frame.yaw_deg, geom_f, dropped_regions=dropped)
             out[k] = 0.5 * (s_o + s_f)
         return out
 
@@ -117,15 +145,20 @@ class V4Engine:
 class Session:
     def __init__(self, *, session_id: str | None = None, engine_hint: V4Engine | None = None) -> None:
         self.session_id = session_id or datetime.now().strftime("v4_%Y%m%d_%H%M%S_%f")
-        buckets = engine_hint.buckets if engine_hint else SWEEP_BUCKETS
-        l_thr = engine_hint.lighting_threshold if engine_hint else 0.20
-        min_pairs = engine_hint.min_symmetric_pairs if engine_hint else 2
+        meta = engine_hint.manifest if engine_hint else load_v4_manifest_meta()
+        pp = meta.get("preprocess") or {}
+        cal = meta.get("calibration") or {}
+        buckets = engine_hint.buckets if engine_hint else tuple(int(b) for b in pp.get("bucket_centers_deg", SWEEP_BUCKETS))
+        l_thr = engine_hint.lighting_threshold if engine_hint else float(cal.get("lighting_warn_threshold", 0.20))
+        min_pairs = engine_hint.min_symmetric_pairs if engine_hint else int(pp.get("min_symmetric_pairs", 2))
+        self._lock = threading.RLock()
         self.collector = FreeSweepCollector(
             buckets=buckets, min_symmetric_pairs=min_pairs, lighting_threshold=l_thr
         )
         self.scores: dict[int, float] = {}
         self.geoms: dict[int, dict[str, float]] = {}
         self.underflows: dict[int, bool] = {}
+        self._scored_frame_ids: dict[int, int] = {}
         self.jobs: queue.Queue[int] = queue.Queue()
         self.finish_event = threading.Event()
         self.closed = threading.Event()
@@ -135,48 +168,85 @@ class Session:
         self.result: dict[str, Any] | None = None
         self.last = time.monotonic()
         self.saved_path: str | None = None
-        self.artifact_id = engine_hint.manifest["artifact_id"] if engine_hint else "pending"
+        self.artifact_id = str(meta.get("artifact_id", "pending"))
         self.device_name = engine_hint.device if engine_hint else "cpu"
 
     def frame(self, det, mesh, rgb: np.ndarray, active: bool) -> dict[str, Any]:
-        prev_ids = {b: f.frame_id for b, f in self.collector.frames.items()}
-        info = self.collector.step(det, mesh, rgb, active)
-        b_upd = info.get("updated")
-        if b_upd is not None and self.collector.frames[b_upd].frame_id != prev_ids.get(b_upd):
-            self.jobs.put(int(b_upd))
-        if info["complete"]:
-            self.finish_event.set()
-        return info
+        with self._lock:
+            if self.closed.is_set() or self.finish_event.is_set():
+                med_dl, warn_dl = self.collector.lighting_summary()
+                return {
+                    "yaw": None,
+                    "pitch": None,
+                    "roll": None,
+                    "hint": "분석이 진행 중이에요.",
+                    "done": sorted(self.collector.frames.keys()),
+                    "updated": None,
+                    "count": len(self.collector.frames),
+                    "total": len(self.collector.buckets),
+                    "can_finish": self.collector.can_finish(),
+                    "complete": self.collector.is_complete(),
+                    "lighting_imbalance": med_dl,
+                    "lighting_warning": warn_dl,
+                    "yaw_sign_ok": not self.collector.yaw_sign_mismatch,
+                }
+            prev_ids = {b: f.frame_id for b, f in self.collector.frames.items()}
+            info = self.collector.step(det, mesh, rgb, active)
+            b_upd = info.get("updated")
+            if b_upd is not None and self.collector.frames[b_upd].frame_id != prev_ids.get(b_upd):
+                self.jobs.put(int(b_upd))
+            if info["complete"]:
+                self.finish_event.set()
+            return info
 
     def trigger_finish(self) -> None:
-        if not self.collector.can_finish():
-            raise ValueError("정면(0°)과 대칭되는 최소 2쌍의 각도를 먼저 촬영해 주세요.")
-        self.finish_event.set()
+        with self._lock:
+            if not self.collector.can_finish():
+                raise ValueError("정면(0°)과 대칭되는 최소 2쌍의 각도를 먼저 촬영해 주세요.")
+            self.finish_event.set()
 
-    def _nearest_bucket(self, target_yaw: float) -> int:
-        return min(self.scores.keys(), key=lambda b: abs(float(b) - float(target_yaw)))
+    def photos_payload(self) -> dict[str, str]:
+        with self._lock:
+            snap = sorted(self.collector.frames.items())
+        return {str(b): encode_preview(f.crop_rgb) for b, f in snap}
 
     def _run_final_analysis(self, engine: V4Engine) -> dict[str, Any]:
-        # Drain any queued newly-improved frames first
+        # Drain queued updates, then snapshot frames to ensure scores/geoms/frames match 100%.
         while True:
             try:
-                b = self.jobs.get_nowait()
+                self.jobs.get_nowait()
             except queue.Empty:
                 break
-            fr = self.collector.frames.get(b)
-            if fr is not None:
-                sc, gm, uf = engine.score_frame(fr)
-                self.scores[b] = sc
-                self.geoms[b] = gm
-                self.underflows[b] = bool(uf)
+        with self._lock:
+            frames_snap = dict(self.collector.frames)
+            med_dl, _ = self.collector.lighting_summary()
+            yaw_mismatch = bool(self.collector.yaw_sign_mismatch)
+            scored_ids_snap = dict(self._scored_frame_ids)
+            scores_snap = dict(self.scores)
+            geoms_snap = dict(self.geoms)
+            underflows_snap = dict(self.underflows)
 
-        bucket_scores = {float(self.collector.frames[b].yaw_deg): float(sc) for b, sc in self.scores.items()}
-        med_dl, _ = self.collector.lighting_summary()
-        max_pose_err = max(
-            (abs(abs(self.collector.frames[b].yaw_deg) - abs(self.collector.frames[-b].yaw_deg))
-             for b in self.scores if b > 0 and -b in self.scores),
-            default=None,
-        )
+        for b, fr in sorted(frames_snap.items()):
+            if scored_ids_snap.get(b) != fr.frame_id:
+                sc, gm, uf = engine.score_frame(fr)
+                scores_snap[b] = sc
+                geoms_snap[b] = gm
+                underflows_snap[b] = bool(uf)
+                scored_ids_snap[b] = fr.frame_id
+        with self._lock:
+            self.scores.update(scores_snap)
+            self.geoms.update(geoms_snap)
+            self.underflows.update(underflows_snap)
+            self._scored_frame_ids.update(scored_ids_snap)
+
+        def _attach_meta(dec: dict[str, Any]) -> dict[str, Any]:
+            dec["sprite_sign_mult"] = engine.sprite_sign_mult
+            dec["bucket_scores"] = {str(b): round(float(scores_snap[b]), 5) for b in sorted(scores_snap)}
+            return dec
+
+        bucket_scores = {float(frames_snap[b].yaw_deg): float(sc) for b, sc in scores_snap.items()}
+        any_sym_pair = any(b > 0 and -b in frames_snap for b in frames_snap)
+
         # First pass (no XAI callbacks) to determine optimal yaw & winning side for contrast selection
         pre = evaluate_decision_and_xai(
             session_id=self.session_id,
@@ -184,30 +254,45 @@ class Session:
             xai_method=engine.manifest["xai"]["method"],
             calibration=engine.manifest["calibration"],
             bucket_scores=bucket_scores,
-            yaw_sign_mismatch=self.collector.yaw_sign_mismatch,
+            yaw_sign_mismatch=yaw_mismatch,
             landmark_missing=(len(bucket_scores) == 0),
             lighting_imbalance=med_dl,
-            matched_pair_pose_err_deg=max_pose_err,
-            side_pair_missing=(not any(b > 0 and -b in self.scores for b in self.scores)),
+            matched_pair_pose_err_deg=None,
+            side_pair_missing=(not any_sym_pair),
             max_pair_pose_err_deg=engine.max_pair_pose_err_deg,
         )
         opt_yaw = pre.get("optimal_yaw_deg")
-        if opt_yaw is None or 0 not in self.scores:
+        if opt_yaw is None or 0 not in frames_snap:
             build_korean_explanation(pre)
-            return pre
+            return _attach_meta(pre)
 
-        b_opt = self._nearest_bucket(float(opt_yaw))
-        b_front = 0
-        b_opp = self._nearest_bucket(-float(self.collector.frames[b_opt].yaw_deg))
-        f_opt, g_opt = self.collector.frames[b_opt], self.geoms[b_opt]
-        f_front, g_front = self.collector.frames[b_front], self.geoms[b_front]
-        f_opp, g_opp = self.collector.frames[b_opp], self.geoms[b_opp]
+        front_yaw = float(engine.manifest["calibration"].get("front_yaw_deg", 5.0))
+        b_opt = min(sorted(frames_snap.keys()), key=lambda b: abs(float(frames_snap[b].yaw_deg) - float(opt_yaw)))
+        f_opt, g_opt = frames_snap[b_opt], geoms_snap[b_opt]
+        f_front, g_front = frames_snap[0], geoms_snap[0]
 
-        # Ensure side contrast order matches delta_side (positive = right wins)
-        if float(self.scores[b_opt]) >= float(self.scores[b_opp]):
-            s_a, ga, s_b, gb = f_opt, g_opt, f_opp, g_opp
+        b_opp: int | None = None
+        pair_pose_err: float | None = None
+        pair_missing = False
+        if abs(float(opt_yaw)) <= front_yaw or b_opt == 0:
+            b_opp = None
         else:
-            s_a, ga, s_b, gb = f_opp, g_opp, f_opt, g_opt
+            opp_cands = [b for b in sorted(frames_snap.keys()) if (frames_snap[b].yaw_deg * f_opt.yaw_deg) < 0.0]
+            if opp_cands:
+                b_opp = min(opp_cands, key=lambda b: abs(abs(frames_snap[b].yaw_deg) - abs(f_opt.yaw_deg)))
+                pair_pose_err = abs(abs(f_opt.yaw_deg) - abs(frames_snap[b_opp].yaw_deg))
+            else:
+                pair_missing = True
+
+        side_fn = None
+        if b_opp is not None:
+            b_pos = b_opt if f_opt.yaw_deg > 0.0 else b_opp
+            b_neg = b_opp if f_opt.yaw_deg > 0.0 else b_opt
+            if pre.get("better_side") == "right":
+                s_a, ga, s_b, gb = frames_snap[b_pos], geoms_snap[b_pos], frames_snap[b_neg], geoms_snap[b_neg]
+            else:
+                s_a, ga, s_b, gb = frames_snap[b_neg], geoms_snap[b_neg], frames_snap[b_pos], geoms_snap[b_pos]
+            side_fn = lambda: engine.compute_4slot_contrast_xai(s_a, ga, s_b, gb)
 
         decision = evaluate_decision_and_xai(
             session_id=self.session_id,
@@ -215,21 +300,19 @@ class Session:
             xai_method=engine.manifest["xai"]["method"],
             calibration=engine.manifest["calibration"],
             bucket_scores=bucket_scores,
-            yaw_sign_mismatch=self.collector.yaw_sign_mismatch,
+            yaw_sign_mismatch=yaw_mismatch,
             landmark_missing=(len(bucket_scores) == 0),
             lighting_imbalance=med_dl,
-            matched_pair_pose_err_deg=max_pose_err,
-            side_pair_missing=(not any(b > 0 and -b in self.scores for b in self.scores)),
-            side_mask_underflow=(self.underflows.get(b_opt, False) or self.underflows.get(b_opp, False)),
-            angle_mask_underflow=(self.underflows.get(b_opt, False) or self.underflows.get(b_front, False)),
-            side_shapley_fn=lambda: engine.compute_4slot_contrast_xai(s_a, ga, s_b, gb),
+            matched_pair_pose_err_deg=pair_pose_err,
+            side_pair_missing=pair_missing,
+            side_mask_underflow=(underflows_snap.get(b_opt, False) or (underflows_snap.get(b_opp, False) if b_opp is not None else False)),
+            angle_mask_underflow=(underflows_snap.get(b_opt, False) or underflows_snap.get(0, False)),
+            side_shapley_fn=side_fn,
             angle_shapley_fn=lambda: engine.compute_4slot_contrast_xai(f_opt, g_opt, f_front, g_front),
             max_pair_pose_err_deg=engine.max_pair_pose_err_deg,
         )
-        build_korean_explanation(decision, geom_opt=g_opt, geom_front=g_front)
-        decision["sprite_sign_mult"] = engine.sprite_sign_mult
-        decision["bucket_scores"] = {str(b): round(float(self.scores[b]), 5) for b in sorted(self.scores)}
-        return decision
+        build_korean_explanation(decision)
+        return _attach_meta(decision)
 
     def work(self, engine: V4Engine) -> None:
         self.loading = False
@@ -238,49 +321,70 @@ class Session:
         while not self.closed.is_set():
             if self.finish_event.is_set() and self.jobs.empty() and self.result is None:
                 self.analyzing = True
-                self.result = self._run_final_analysis(engine)
-                self.analyzing = False
+                try:
+                    self.result = self._run_final_analysis(engine)
+                finally:
+                    self.analyzing = False
                 return
             try:
                 b = self.jobs.get(timeout=0.2)
             except queue.Empty:
                 continue
-            fr = self.collector.frames.get(b)
-            if fr is None:
-                continue
+            with self._lock:
+                fr = self.collector.frames.get(b)
+                if fr is None or self._scored_frame_ids.get(b) == fr.frame_id:
+                    continue
             sc, gm, uf = engine.score_frame(fr)
-            self.scores[b] = sc
-            self.geoms[b] = gm
-            self.underflows[b] = bool(uf)
+            with self._lock:
+                if self._scored_frame_ids.get(b) != fr.frame_id:
+                    self.scores[b] = sc
+                    self.geoms[b] = gm
+                    self.underflows[b] = bool(uf)
+                    self._scored_frame_ids[b] = fr.frame_id
 
     def status(self) -> dict[str, Any]:
         if self.error:
             raise ValueError(self.error)
+        with self._lock:
+            count = len(self.collector.frames)
+            scored = len(self.scores)
+            total = len(self.collector.buckets)
+            complete = self.collector.is_complete()
+            can_finish = self.collector.can_finish()
         return {
             "loading": self.loading,
-            "scored": len(self.scores),
-            "total": len(self.collector.buckets),
-            "complete": self.collector.is_complete(),
-            "can_finish": self.collector.can_finish(),
+            "scored": scored,
+            "count": count,
+            "total": total,
+            "complete": complete,
+            "can_finish": can_finish,
             "analyzing": self.analyzing,
             "result": self.result,
         }
 
-    def submit_feedback(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def submit_feedback(self, payload: Any) -> dict[str, Any]:
         if self.result is None:
             raise ValueError("분석이 끝난 뒤에 피드백을 남길 수 있어요.")
+        if not isinstance(payload, dict):
+            raise ValueError("피드백 형식이 올바르지 않아요.")
         import mediapipe as mp
         import platform
 
         sat = payload.get("user_satisfaction_1to5")
+        if sat is not None and (isinstance(sat, bool) or not isinstance(sat, int)):
+            raise ValueError("만족도는 1~5 사이의 정수여야 해요.")
         sel_yaw = payload.get("user_selected_yaw_deg")
+        if sel_yaw is not None and (isinstance(sel_yaw, bool) or not isinstance(sel_yaw, (int, float))):
+            raise ValueError("선호 각도 값이 올바르지 않아요.")
+        with self._lock:
+            captured_buckets = len(self.collector.frames)
         rec = {
             "session_id": self.session_id,
             "artifact_id": self.artifact_id,
             "os_platform": platform.system().lower(),
             "device": self.device_name,
             "mediapipe_version": getattr(mp, "__version__", "unknown"),
-            "captured_buckets": len(self.collector.frames),
+            "captured_buckets": captured_buckets,
             "lighting_imbalance": self.result.get("lighting_imbalance"),
             "lighting_warning_fired": bool(self.result.get("lighting_warning")),
             "better_side": self.result.get("better_side"),
@@ -288,7 +392,7 @@ class Session:
             "optimal_yaw_deg": self.result.get("optimal_yaw_deg"),
             "side_xai_abstained": bool(self.result["xai"]["side_xai"]["abstained"]),
             "angle_xai_abstained": bool(self.result["xai"]["angle_xai"]["abstained"]),
-            "user_satisfaction_1to5": int(sat) if sat is not None else None,
+            "user_satisfaction_1to5": sat,
             "user_selected_yaw_deg": float(sel_yaw) if sel_yaw is not None else None,
         }
         out = append_feedback(rec, ROOT / "feedback_v4.jsonl")
@@ -299,11 +403,13 @@ class Session:
             raise ValueError("분석이 끝나면 저장할 수 있어요.")
         if self.saved_path:
             return self.saved_path
+        with self._lock:
+            frames_snap = sorted(self.collector.frames.items())
+            scores_snap = dict(self.scores)
         folder = ROOT / datetime.now().strftime("SelfieV4_%Y%m%d_%H%M%S_%f")
         folder.mkdir(parents=True, exist_ok=True)
         rows = []
-        for b in sorted(self.collector.frames.keys()):
-            fr = self.collector.frames[b]
+        for b, fr in frames_snap:
             cv2.imencode(".png", cv2.cvtColor(fr.crop_rgb, cv2.COLOR_RGB2BGR))[1].tofile(
                 str(folder / f"bucket_{b:+d}.png")
             )
@@ -315,11 +421,11 @@ class Session:
                     "roll_deg": round(fr.roll_deg, 2),
                     "sharpness": round(fr.sharp, 2),
                     "delta_l_cheek": round(fr.delta_l_cheek, 4),
-                    "score_sym": round(self.scores.get(b, 0.0), 6),
+                    "score_sym": round(scores_snap.get(b, 0.0), 6),
                 }
             )
         with (folder / "scores_v4.csv").open("w", encoding="utf-8-sig", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+            writer = csv.DictWriter(f, fieldnames=CSV_FIELDNAMES)
             writer.writeheader()
             writer.writerows(rows)
         (folder / "summary_v4.json").write_text(

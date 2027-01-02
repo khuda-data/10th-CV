@@ -57,6 +57,24 @@ def _face_oval_mask(landmarks_crop_px: np.ndarray, h: int, w: int) -> np.ndarray
     return canvas > 0.5
 
 
+def compute_4slot_pixel_masks(
+    landmarks_crop_px: np.ndarray, h: int, w: int
+) -> dict[str, np.ndarray]:
+    """Return 4 mutually exclusive pixel boolean masks plus 'face_oval'."""
+    reg_px = rasterize_region_pixel_masks(landmarks_crop_px, image_size=h)
+    eyes_m = reg_px[0] > 0.5
+    nose_m = (reg_px[1] > 0.5) & ~eyes_m
+    jaw_m = (reg_px[2] > 0.5) & ~eyes_m & ~nose_m
+    face_m = _face_oval_mask(landmarks_crop_px, h, w)
+    return {
+        "eyes_brows": eyes_m,
+        "nose": nose_m,
+        "jaw_lower": jaw_m,
+        CANVAS_ID: face_m & ~(eyes_m | nose_m | jaw_m),
+        "face_oval": face_m,
+    }
+
+
 def occlude_pixels(
     crop_rgb: np.ndarray,
     landmarks_crop_px: np.ndarray,
@@ -66,21 +84,11 @@ def occlude_pixels(
 ) -> np.ndarray:
     """Occlude one of the 4 mutually exclusive canonical slots (eyes_brows, nose, jaw_lower, skin_global)."""
     h, w = crop_rgb.shape[:2]
-    reg_px = rasterize_region_pixel_masks(landmarks_crop_px, image_size=h)
-    eyes_m = reg_px[0] > 0.5
-    nose_m = (reg_px[1] > 0.5) & ~eyes_m
-    jaw_m = (reg_px[2] > 0.5) & ~eyes_m & ~nose_m
-    face_m = _face_oval_mask(landmarks_crop_px, h, w)
-
-    slot_map = {
-        "eyes_brows": eyes_m,
-        "nose": nose_m,
-        "jaw_lower": jaw_m,
-        CANVAS_ID: face_m & ~(eyes_m | nose_m | jaw_m),
-    }
-    if region_id not in slot_map:
+    slot_masks = compute_4slot_pixel_masks(landmarks_crop_px, h, w)
+    face_m = slot_masks.pop("face_oval")
+    if region_id not in slot_masks:
         raise ValueError(f"Unknown occlusion slot: {region_id}")
-    target = slot_map[region_id]
+    target = slot_masks[region_id]
 
     out = crop_rgb.copy()
     if not target.any():
@@ -216,25 +224,25 @@ class UnifiedScorer:
         return 0.5 * (s_orig + s_flip)
 
 
-def _select_device_with_parity(torch_mod: Any, model_cls: Any, model_dir: str | Path) -> str:
-    """Use Apple Silicon MPS float32 only if CPU parity max abs err < 1e-4; else CPU 4 threads."""
+def _select_device_with_parity(torch_mod: Any, model_cls: Any, model_dir: str | Path) -> tuple[str, Any]:
+    """Load DINOv2 once; use Apple Silicon MPS float32 only if CPU parity max abs err < 1e-4."""
+    model = model_cls.from_pretrained(str(model_dir), local_files_only=True).to("cpu").eval()
     if hasattr(torch_mod.backends, "mps") and torch_mod.backends.mps.is_available():
         try:
             probe = torch_mod.zeros((1, 3, 224, 224), dtype=torch_mod.float32)
-            m_cpu = model_cls.from_pretrained(str(model_dir), local_files_only=True).to("cpu").eval()
             with torch_mod.inference_mode():
-                o_cpu = m_cpu(pixel_values=probe).last_hidden_state.numpy()
-            m_mps = m_cpu.to("mps")
+                o_cpu = model(pixel_values=probe).last_hidden_state.numpy()
+            model = model.to("mps").eval()
             with torch_mod.inference_mode():
-                o_mps = m_mps(pixel_values=probe.to("mps")).last_hidden_state.cpu().numpy()
+                o_mps = model(pixel_values=probe.to("mps")).last_hidden_state.cpu().numpy()
             err = float(np.max(np.abs(o_cpu - o_mps)))
-            del m_mps, m_cpu
             if err < 1e-4:
-                return "mps"
+                return "mps", model
+            model = model.to("cpu").eval()
         except Exception:
-            pass
+            model = model.to("cpu").eval()
     torch_mod.set_num_threads(4)
-    return "cpu"
+    return "cpu", model
 
 
 class FrozenDinov2PatchBackbone:
@@ -258,10 +266,13 @@ class FrozenDinov2PatchBackbone:
         self.torch = torch
         self.token_mode = token_mode
         self.pooling = pooling
-        self.device = _select_device_with_parity(torch, Dinov2Model, model_dir) if device == "auto" else device
-        if self.device == "cpu":
-            torch.set_num_threads(4)
-        self.model = Dinov2Model.from_pretrained(str(model_dir), local_files_only=True).to(self.device).eval()
+        if device == "auto":
+            self.device, self.model = _select_device_with_parity(torch, Dinov2Model, model_dir)
+        else:
+            self.device = device
+            if self.device == "cpu":
+                torch.set_num_threads(4)
+            self.model = Dinov2Model.from_pretrained(str(model_dir), local_files_only=True).to(self.device).eval()
         self._mean = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32, device=self.device).view(1, 3, 1, 1)
         self._std = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32, device=self.device).view(1, 3, 1, 1)
 
