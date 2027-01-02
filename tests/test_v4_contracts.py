@@ -898,6 +898,21 @@ class XaiAndFeedbackTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_pitch_roll_gate_and_quality_key(self):
+        from src.capture import (
+            PITCH_MAX_DEG,
+            PITCH_MIN_DEG,
+            PITCH_TARGET_DEG,
+            ROLL_MAX_DEG,
+            _frame_quality_key,
+        )
+        self.assertEqual(PITCH_MIN_DEG, -6.0)
+        self.assertEqual(PITCH_MAX_DEG, 10.0)
+        self.assertEqual(ROLL_MAX_DEG, 8.0)
+        k_center = _frame_quality_key(20.0, 20, 100.0, pitch_deg=PITCH_TARGET_DEG)
+        k_down = _frame_quality_key(20.0, 20, 100.0, pitch_deg=-5.5)
+        self.assertLess(k_center, k_down)
+
 
 if __name__ == "__main__":
     unittest.main()

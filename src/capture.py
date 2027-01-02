@@ -23,6 +23,10 @@ SWEEP_BUCKETS: tuple[int, ...] = (-30, -20, -10, 0, 10, 20, 30)
 BUCKET_TOL_DEG = 3.0
 MIN_SYMMETRIC_PAIRS = 2
 FRONT_YAW_DEG = 5.0
+PITCH_TARGET_DEG = 2.0
+PITCH_MIN_DEG = -6.0
+PITCH_MAX_DEG = 10.0
+ROLL_MAX_DEG = 8.0
 
 
 def create_models():
@@ -87,10 +91,12 @@ def inspect_frame(mesh, rgb: np.ndarray, *, lighting_threshold: float = 0.20) ->
     small = cv2.resize(rgb, None, fx=scale, fy=scale) if scale < 1.0 else rgb
     res = mesh.detect(_mp_image(small))
     if not res.face_landmarks or not res.facial_transformation_matrixes:
-        return {"ok": False, "yaw": None, "pitch": None, "roll": None, "hint": "얼굴을 화면 중앙에 맞춰 주세요", "yaw_sign_ok": True}
+        return {"ok": False, "yaw": None, "pitch": None, "roll": None, "pitch_ok": False, "roll_ok": False, "hint": "얼굴을 화면 중앙에 맞춰 주세요", "yaw_sign_ok": True}
 
     rot = np.asarray(res.facial_transformation_matrixes[0], dtype=np.float64)
     yaw, pitch, roll = rotation_matrix_to_canonical_ypr(rot)
+    pitch_ok = bool(PITCH_MIN_DEG <= pitch <= PITCH_MAX_DEG)
+    roll_ok = bool(abs(roll) <= ROLL_MAX_DEG)
     pts = np.array([(v.x * w, v.y * h) for v in res.face_landmarks[0]], dtype=np.float32)
     yaw_sign_ok = check_yaw_sign_anatomical(yaw, pts)
 
@@ -106,34 +112,40 @@ def inspect_frame(mesh, rgb: np.ndarray, *, lighting_threshold: float = 0.20) ->
         light_warn = bool(l_info["lighting_warning"])
 
     if not yaw_sign_ok:
-        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "hint": "카메라 반전 설정을 확인해 주세요", "yaw_sign_ok": False, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
+        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": pitch_ok, "roll_ok": roll_ok, "hint": "카메라 반전 설정을 확인해 주세요", "yaw_sign_ok": False, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
     if int(lo.min()) < 1 or int(hi[0]) >= w or int(hi[1]) >= h:
-        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "hint": "얼굴 전체가 화면에 보이게 해 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
+        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": pitch_ok, "roll_ok": roll_ok, "hint": "얼굴 전체가 화면에 보이게 해 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
     if int(hi[0] - lo[0]) < 40 or int(hi[1] - lo[1]) < max(80, int(h * 0.24)):
-        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "hint": "카메라에 조금 더 가까이 와 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
-    if abs(roll) > 13.0 or abs(pitch) > 19.0:
-        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "hint": "고개를 세우고 카메라를 눈높이에 맞춰 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
+        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": pitch_ok, "roll_ok": roll_ok, "hint": "카메라에 조금 더 가까이 와 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
+    if pitch > PITCH_MAX_DEG:
+        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": False, "roll_ok": roll_ok, "hint": "고개가 들렸어요 · 턱을 살짝 당겨 내려 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
+    if pitch < PITCH_MIN_DEG:
+        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": False, "roll_ok": roll_ok, "hint": "고개가 숙여졌어요 · 턱을 살짝 들어 올려 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
+    if abs(roll) > ROLL_MAX_DEG:
+        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": pitch_ok, "roll_ok": False, "hint": "고개가 기울어졌어요 · 수평으로 맞춰 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
     ear_min = min(
         dist(159, 145) / max(1.0, dist(33, 133)),
         dist(386, 374) / max(1.0, dist(362, 263)),
     )
     if ear_min < 0.115:
-        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "hint": "눈을 자연스럽게 떠 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
+        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": pitch_ok, "roll_ok": roll_ok, "hint": "눈을 자연스럽게 떠 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
 
     gray = cv2.cvtColor(rgb[lo[1] : hi[1], lo[0] : hi[0]], cv2.COLOR_RGB2GRAY)
     tile = cv2.resize(gray, (128, 128), interpolation=cv2.INTER_AREA)
     center = tile[32:96, 22:106]
     if float(center.mean()) < 42.0 or float(center.mean()) > 231.0:
-        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "hint": "얼굴에 비치는 빛의 밝기를 조절해 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
+        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": pitch_ok, "roll_ok": roll_ok, "hint": "얼굴에 비치는 빛의 밝기를 조절해 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
     sharp = float(cv2.Laplacian(tile, cv2.CV_32F).var())
     if sharp < 12.0:
-        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "hint": "잠시 천천히 움직여 초점을 맞춰 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
+        return {"ok": False, "yaw": yaw, "pitch": pitch, "roll": roll, "pitch_ok": pitch_ok, "roll_ok": roll_ok, "hint": "잠시 천천히 움직여 초점을 맞춰 주세요", "yaw_sign_ok": True, "delta_l_cheek": delta_l, "lighting_warning": light_warn}
 
     return {
         "ok": True,
         "yaw": yaw,
         "pitch": pitch,
         "roll": roll,
+        "pitch_ok": pitch_ok,
+        "roll_ok": roll_ok,
         "sharp": sharp,
         "pts": pts,
         "delta_l_cheek": delta_l,
@@ -143,8 +155,14 @@ def inspect_frame(mesh, rgb: np.ndarray, *, lighting_threshold: float = 0.20) ->
     }
 
 
-def _frame_quality_key(yaw_deg: float, bucket_deg: int, sharp: float) -> float:
-    return abs(float(yaw_deg) - float(bucket_deg)) - min(float(sharp), 300.0) / 1000.0
+def _frame_quality_key(
+    yaw_deg: float, bucket_deg: int, sharp: float, pitch_deg: float = PITCH_TARGET_DEG
+) -> float:
+    return (
+        abs(float(yaw_deg) - float(bucket_deg))
+        + 0.35 * abs(float(pitch_deg) - PITCH_TARGET_DEG)
+        - min(float(sharp), 300.0) / 1000.0
+    )
 
 
 class FreeSweepCollector:
@@ -208,9 +226,9 @@ class FreeSweepCollector:
             yaw = float(info["yaw"])
             best_b = min(self.buckets, key=lambda b: abs(yaw - float(b)))
             if abs(yaw - float(best_b)) <= self.tol_deg:
-                new_key = _frame_quality_key(yaw, best_b, float(info["sharp"]))
+                new_key = _frame_quality_key(yaw, best_b, float(info["sharp"]), float(info["pitch"]))
                 prev = self.frames.get(best_b)
-                if prev is None or new_key < _frame_quality_key(prev.yaw_deg, best_b, prev.sharp):
+                if prev is None or new_key < _frame_quality_key(prev.yaw_deg, best_b, prev.sharp, prev.pitch_deg):
                     res = crop_face_with_meta(detector, rgb)
                     if res is not None:
                         crop_rgb, meta = res
@@ -238,6 +256,10 @@ class FreeSweepCollector:
             "yaw": None if info["yaw"] is None else round(float(info["yaw"]), 2),
             "pitch": None if info["pitch"] is None else round(float(info["pitch"]), 2),
             "roll": None if info["roll"] is None else round(float(info["roll"]), 2),
+            "pitch_ok": bool(info.get("pitch_ok", False)),
+            "roll_ok": bool(info.get("roll_ok", False)),
+            "pitch_range": [PITCH_MIN_DEG, PITCH_MAX_DEG],
+            "pitch_target": PITCH_TARGET_DEG,
             "hint": info["hint"],
             "done": sorted(self.frames.keys()),
             "updated": updated_bucket,

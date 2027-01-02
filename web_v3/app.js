@@ -72,6 +72,10 @@ function clear() {
   txt('counter', '미리보기');
   $('lightPill').className = 'pill pill-neutral';
   txt('lightPill', '조명 측정 대기');
+  $('pitchPill').className = 'pill pill-neutral';
+  txt('pitchPill', '상하 각도 측정 대기');
+  $('pitchDot').className = 'pitch-dot';
+  $('pitchDot').style.top = '46%';
   for (const cell of $('ticks').children) cell.className = '';
   show('home');
 }
@@ -181,6 +185,39 @@ function updateLightPill(dl, warn) {
   }
 }
 
+function updatePitchUI(pitch, pitchOk, range) {
+  const pill = $('pitchPill');
+  const dot = $('pitchDot');
+  if (pitch === null || pitch === undefined) {
+    pill.className = 'pill pill-neutral';
+    txt('pitchPill', '상하 각도 측정 대기');
+    dot.className = 'pitch-dot';
+    dot.style.top = '46%';
+    return;
+  }
+  const lo = Array.isArray(range) && range.length === 2 ? Number(range[0]) : -6;
+  const hi = Array.isArray(range) && range.length === 2 ? Number(range[1]) : 10;
+  const clamped = Math.max(-25, Math.min(25, Number(pitch)));
+  const pct = ((25 - clamped) / 50) * 100;
+  dot.style.top = pct.toFixed(1) + '%';
+  dot.className = 'pitch-dot ' + (pitchOk ? 'is-ok' : 'is-warn');
+  const r = Math.round(Number(pitch));
+  const fmt = (r >= 0 ? '+' : '') + r + '°';
+  if (pitchOk) {
+    pill.className = 'pill pill-ok';
+    txt('pitchPill', '상하 각도 적정 (' + fmt + ')');
+  } else if (Number(pitch) > hi) {
+    pill.className = 'pill pill-warn';
+    txt('pitchPill', '고개 들림 (' + fmt + ') · 턱을 내려 주세요');
+  } else if (Number(pitch) < lo) {
+    pill.className = 'pill pill-warn';
+    txt('pitchPill', '고개 숙임 (' + fmt + ') · 턱을 들어 주세요');
+  } else {
+    pill.className = 'pill pill-warn';
+    txt('pitchPill', '상하 각도 조정 (' + fmt + ')');
+  }
+}
+
 async function loop(id) {
   try {
     while (id === key && stage === 'capture') {
@@ -198,13 +235,14 @@ async function loop(id) {
       const s = await api(active ? 'frame' : 'preview', image, id);
       if (key !== id || stage !== 'capture') return;
 
-      $('go').disabled = s.yaw === null;
+      $('go').disabled = (s.yaw === null || !s.pitch_ok || !s.roll_ok);
       $('finishBtn').disabled = !s.can_finish;
       txt('actual', s.yaw === null ? '얼굴 찾는 중' : fmtYaw(s.yaw));
       txt('hint', s.yaw_sign_ok === false ? '카메라 좌우 반전 설정을 확인해 주세요.' : s.hint);
       txt('counter', s.count + ' / ' + s.total + ' 구간 완료');
       txt('motion', active ? (s.complete ? '분석 준비 완료!' : '천천히 좌우로 회전하세요') : '정면을 바라보세요');
       updateLightPill(s.lighting_imbalance, s.lighting_warning);
+      updatePitchUI(s.pitch, s.pitch_ok, s.pitch_range);
 
       [...$('ticks').children].forEach((el, i) => {
         const b = buckets[i];

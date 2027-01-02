@@ -57,15 +57,16 @@
     <button class="reset">취소</button>
   </div>
   <div class="camera">
-    <div class="screen"><video autoplay playsinline muted></video><div class="oval"></div><div id="actual"></div></div>
+    <div class="screen"><video autoplay playsinline muted></video><div class="oval"></div><div id="actual"></div><div id="pitchGauge" class="pitch-gauge" aria-hidden="true"><div class="pitch-safe"><div class="pitch-center"></div></div><div id="pitchDot" class="pitch-dot"></div></div></div>
     <div class="guide">
       <small id="counter">미리보기</small>
       <h2 id="motion">카메라 준비 중</h2>
       <div id="lightPill" class="pill pill-neutral">조명 측정 대기</div>
+      <div id="pitchPill" class="pill pill-neutral">상하 각도 측정 대기</div>
       <p id="hint" role="status">카메라 권한을 허용해 주세요.</p>
       <div id="ticks"></div>
       <div class="ends"><span>← 왼쪽 얼굴(-30°)</span><span>정면</span><span>오른쪽 얼굴(+30°) →</span></div>
-      <p class="fine">정면(0°)과 양쪽 대칭 2쌍 이상을 모으면 바로 분석할 수 있어요. 7구간을 다 채우면 자동으로 분석을 시작해요.</p>
+      <p class="fine">오른쪽 상하 게이지가 초록 구간(-6°~+10°)에 들어온 상태로 좌우만 천천히 돌려 주세요. 정면(0°)과 양쪽 대칭 2쌍 이상을 모으면 바로 분석할 수 있어요.</p>
       <button id="go" class="primary" disabled>촬영 시작 <span>→</span></button>
       <button id="finishBtn" class="primary" hidden disabled>촬영 완료 · 분석하기 <span>→</span></button>
       <div id="live" class="note"></div>

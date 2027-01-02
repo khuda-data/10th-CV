@@ -117,3 +117,9 @@ summary{cursor:pointer;color:var(--green);font-weight:bold}details p{font-size:1
 #satBtns button { width: 32px; height: 32px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border-radius: 8px; border: 1px solid #c2d4ce; background: #fff; cursor: pointer; font-weight: 600; }
 #satBtns button[aria-pressed="true"] { background: #183c38; color: #fff; border-color: #183c38; }
 #fbYaw { height: 34px; border-radius: 8px; border: 1px solid #c2d4ce; padding: 0 8px; background: #fff; }
+.pitch-gauge { position: absolute; right: 14px; top: 50%; transform: translateY(-50%); width: 14px; height: 54%; background: rgba(9, 39, 36, 0.72); border: 1px solid rgba(255, 255, 255, 0.28); border-radius: 999px; pointer-events: none; }
+.pitch-safe { position: absolute; left: 2px; right: 2px; top: 30%; height: 32%; background: rgba(69, 196, 152, 0.42); border: 1px solid rgba(110, 236, 190, 0.85); border-radius: 999px; }
+.pitch-center { position: absolute; left: 0; right: 0; top: 50%; height: 2px; background: rgba(255, 255, 255, 0.85); transform: translateY(-50%); }
+.pitch-dot { position: absolute; left: 50%; top: 46%; width: 16px; height: 16px; border-radius: 50%; background: #d0ddd8; border: 2px solid #fff; transform: translate(-50%, -50%); transition: top 80ms linear, background 120ms ease; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35); }
+.pitch-dot.is-ok { background: #36c98e; }
+.pitch-dot.is-warn { background: #f66140; }
