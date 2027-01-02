@@ -239,14 +239,17 @@ async function loop(id) {
       $('finishBtn').disabled = !s.can_finish;
       txt('actual', s.yaw === null ? '얼굴 찾는 중' : fmtYaw(s.yaw));
       txt('hint', s.yaw_sign_ok === false ? '카메라 좌우 반전 설정을 확인해 주세요.' : s.hint);
-      txt('counter', s.count + ' / ' + s.total + ' 구간 완료');
+      txt('counter', s.count + ' / ' + s.total + ' 구간 (' + (Array.isArray(s.full_done) ? s.full_done.length : s.count) + ' 안정화)');
       txt('motion', active ? (s.complete ? '분석 준비 완료!' : '천천히 좌우로 회전하세요') : '정면을 바라보세요');
       updateLightPill(s.lighting_imbalance, s.lighting_warning);
       updatePitchUI(s.pitch, s.pitch_ok, s.pitch_range);
 
       [...$('ticks').children].forEach((el, i) => {
         const b = buckets[i];
-        el.classList.toggle('done', s.done.includes(b));
+        const sc = (s.sample_counts && Number(s.sample_counts[String(b)] || 0)) || (s.done.includes(b) ? 1 : 0);
+        const need = Number(s.min_samples_complete || 2);
+        el.classList.toggle('done', sc >= need);
+        el.classList.toggle('part', sc > 0 && sc < need);
         el.classList.toggle('now', s.yaw !== null && Math.abs(b - s.yaw) <= 3.0);
       });
 

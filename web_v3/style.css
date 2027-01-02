@@ -28,7 +28,7 @@ video{display:block;width:100%;max-height:66vh;transform:scaleX(-1)}.oval{positi
 #actual{position:absolute;bottom:14px;left:50%;transform:translateX(-50%);background:#092724d9;color:white;padding:5px 15px;border-radius:20px;white-space:nowrap;font-variant-numeric:tabular-nums}
 .guide{padding:clamp(20px,3vw,44px);align-self:center}.guide h2{margin:6px 0}.guide .primary{width:100%;margin-top:12px}
 #hint{min-height:58px;color:var(--green);font-weight:bold}#ticks{display:flex;gap:4px;height:32px;align-items:center}
-#ticks i{border-radius:4px;flex:1;height:16px;background:#dfe5dd}#ticks i.done{background:#459887}#ticks i.now{outline:2px solid #193d37;outline-offset:1px}
+#ticks i{border-radius:4px;flex:1;height:16px;background:#dfe5dd}#ticks i.part{background:#9ac7bb}#ticks i.done{background:#459887}#ticks i.now{outline:2px solid #193d37;outline-offset:1px}
 .ends{font-size:12px;margin:6px 0 18px}.guide label{display:block;margin-top:12px}#live{margin-top:12px}
 input[type=range],progress{display:block;width:100%;accent-color:var(--green);margin:14px 0 4px}progress{height:8px}
 summary{cursor:pointer;color:var(--green);font-weight:bold}details p{font-size:14px;margin-top:8px}.actions{justify-content:flex-end;margin-top:20px}

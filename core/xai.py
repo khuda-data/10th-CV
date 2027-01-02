@@ -281,19 +281,21 @@ def evaluate_decision_and_xai(
     # Helper for independent angle_xai (priorities 5, 7, 8)
     zero_idx = int(np.argmin(np.abs(grid)))
     has_zero = bool(np.min(np.abs(obs_x)) <= front_yaw)
-    angle_margin = float(opt_score - smooth[zero_idx]) if has_zero else 0.0
-    if angle_mask_underflow:
-        angle_xai = _abstain_obj("mask_underflow")
-    elif not has_zero or abs(opt_yaw) <= front_yaw:
-        angle_xai = _abstain_obj("margin_below_noise")
-    elif abs(angle_margin) < xai_abstain_k * sigma_angle:
-        angle_xai = _abstain_obj("margin_below_noise")
-    elif angle_shapley_fn is None:
-        angle_xai = _abstain_obj("margin_below_noise")
-    else:
-        angle_xai = _format_xai(
+
+    # Defer angle_shapley_fn until opt_yaw is finalized on the winning side (avoids duplicate call).
+    def _build_angle_xai(eff_opt_yaw: float, eff_opt_score: float) -> dict[str, Any]:
+        eff_margin = float(eff_opt_score - smooth[zero_idx]) if has_zero else 0.0
+        if angle_mask_underflow:
+            return _abstain_obj("mask_underflow")
+        if not has_zero or abs(eff_opt_yaw) <= front_yaw:
+            return _abstain_obj("margin_below_noise")
+        if abs(eff_margin) < xai_abstain_k * sigma_angle:
+            return _abstain_obj("margin_below_noise")
+        if angle_shapley_fn is None:
+            return _abstain_obj("margin_below_noise")
+        return _format_xai(
             angle_shapley_fn(),
-            contrast_margin=angle_margin,
+            contrast_margin=eff_margin,
             margin_threshold=xai_abstain_k * sigma_angle,
             sigma_phi=sigma_phi,
             xai_abstain_k=xai_abstain_k,
@@ -305,7 +307,7 @@ def evaluate_decision_and_xai(
     if abs_opt <= front_yaw:
         return _pack(
             "symmetric_within_noise", False, 0.0, opt_yaw, bands, sm["curve"],
-            _abstain_obj("side_symmetric"), angle_xai,
+            _abstain_obj("side_symmetric"), _build_angle_xai(opt_yaw, opt_score),
         )
     pos_idx = int(np.argmin(np.abs(grid - abs_opt)))
     neg_idx = int(np.argmin(np.abs(grid - (-abs_opt))))
@@ -328,11 +330,22 @@ def evaluate_decision_and_xai(
     ):
         return _pack(
             "abstained", True, None, opt_yaw, bands, sm["curve"],
-            _abstain_obj("pose_mismatch"), angle_xai,
+            _abstain_obj("pose_mismatch"), _build_angle_xai(opt_yaw, opt_score),
         )
 
-    # Stage 1 Δ_side(θ) = S_sym(x(+θ)) - S_sym(x(-θ)) evaluated at |θ*|
-    delta_side = float(smooth[pos_idx] - smooth[neg_idx])
+    # Stage 1 Δ_side aggregated across supported symmetric angles (10°..30°, step 5°).
+    sym_diffs: list[float] = []
+    for th in (10.0, 15.0, 20.0, 25.0, 30.0):
+        if (
+            gmin <= -th + 1e-6
+            and gmax >= th - 1e-6
+            and float(np.min(np.abs(pos_obs - th))) <= mirror_support_tol
+            and float(np.min(np.abs(neg_obs + th))) <= mirror_support_tol
+        ):
+            p_i = int(np.argmin(np.abs(grid - th)))
+            n_i = int(np.argmin(np.abs(grid + th)))
+            sym_diffs.append(float(smooth[p_i] - smooth[n_i]))
+    delta_side = float(np.mean(sym_diffs)) if sym_diffs else float(smooth[pos_idx] - smooth[neg_idx])
     side_margin_norm = abs(delta_side) / sigma_side
     side_thresh = side_abstain_k * sigma_side
 
@@ -357,16 +370,28 @@ def evaluate_decision_and_xai(
         ]
         return _pack(
             "symmetric_within_noise", False, side_margin_norm, opt_yaw, out_bands, sm["curve"],
-            sym_side_xai, angle_xai,
+            sym_side_xai, _build_angle_xai(opt_yaw, opt_score),
         )
 
     if abs(delta_side) < side_thresh:
         return _pack(
             "symmetric_within_noise", False, side_margin_norm, opt_yaw, bands, sm["curve"],
-            sym_side_xai, angle_xai,
+            sym_side_xai, _build_angle_xai(opt_yaw, opt_score),
         )
 
     better_side = "right" if delta_side > 0.0 else "left"
+    # Restrict optimal angle & bands to the winning half so better_side and opt_yaw never contradict.
+    half_idxs = np.where(grid >= 0.0)[0] if better_side == "right" else np.where(grid <= 0.0)[0]
+    if len(half_idxs) > 0:
+        half_max = float(smooth[half_idxs].max())
+        near_half_max = half_idxs[smooth[half_idxs] >= half_max - 1e-9]
+        best_half_idx = int(min(near_half_max, key=lambda i: abs(float(grid[i]))))
+        opt_yaw = float(grid[best_half_idx])
+        opt_score = float(smooth[best_half_idx])
+        band_mask = smooth >= (opt_score - angle_band_k * sigma_angle)
+        bands = _contiguous_bands(grid, band_mask)
+    angle_xai = _build_angle_xai(opt_yaw, opt_score)
+
     # Priority 5 (side) and 8 (side margin) — check margin BEFORE invoking side_shapley_fn()!
     if side_mask_underflow:
         side_xai = _abstain_obj("mask_underflow")

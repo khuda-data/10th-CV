@@ -105,6 +105,43 @@ class V4Engine:
         score = self.scorer.score_sym(frame.crop_rgb, dm, frame.yaw_deg, geom)
         return float(score), geom, np.array(underflow, dtype=bool)
 
+    def score_bucket_samples(
+        self, samples: list[CaptureFrame], rep: CaptureFrame
+    ) -> tuple[float, dict[str, float], np.ndarray]:
+        """Batch-score up to N frames in one bucket and return their median S_sym."""
+        if len(samples) <= 1:
+            return self.score_frame(rep)
+        crops: list[np.ndarray] = []
+        geoms: list[dict[str, float]] = []
+        geoms_f: list[dict[str, float]] = []
+        for fr in samples:
+            crops.append(fr.crop_rgb)
+            crops.append(np.ascontiguousarray(fr.crop_rgb[:, ::-1, :]))
+            g = extract_geom_features(fr.lm_crop_px, fr.yaw_deg)
+            geoms.append(g)
+            geoms_f.append(flip_geom_features(g))
+        feats = self.backbone.encode_batch(crops)
+        sample_scores: list[float] = []
+        for i, fr in enumerate(samples):
+            s_o = self.scorer.score_from_feat(feats[2 * i], fr.yaw_deg, geoms[i])
+            s_f = self.scorer.score_from_feat(feats[2 * i + 1], -fr.yaw_deg, geoms_f[i])
+            sample_scores.append(0.5 * (s_o + s_f))
+        score_med = float(np.median(sample_scores))
+        rep_geom = extract_geom_features(rep.lm_crop_px, rep.yaw_deg)
+        if self.manifest["xai"].get("method") == "pixel_occlusion_4region":
+            h, w = rep.crop_rgb.shape[:2]
+            slot_masks = compute_4slot_pixel_masks(rep.lm_crop_px, h, w)
+            underflow = any(int(slot_masks[s].sum()) < 16 for s in SLOTS_4)
+        else:
+            mask_out = compute_region_patch_masks(
+                rep.lm_crop_px,
+                image_size=224,
+                patch_size=14,
+                min_patch_weight=float(self.manifest["regions"].get("min_patch_weight", 0.5)),
+            )
+            underflow = bool(mask_out["underflow_regions"])
+        return score_med, rep_geom, np.array(underflow, dtype=bool)
+
     def _score_frame_with_slot_occlusions(self, frame: CaptureFrame, geom: dict[str, float]) -> dict[str, float]:
         """Batched 4-slot pixel occlusion (full + 4 slots, orig + flip = 10 crops in 1 forward pass)."""
         fill_mode = str(self.manifest["xai"].get("occlusion_fill", "face_mean_rgb"))
@@ -158,7 +195,7 @@ class Session:
         self.scores: dict[int, float] = {}
         self.geoms: dict[int, dict[str, float]] = {}
         self.underflows: dict[int, bool] = {}
-        self._scored_frame_ids: dict[int, int] = {}
+        self._scored_frame_ids: dict[int, tuple[int, ...]] = {}
         self.jobs: queue.Queue[int] = queue.Queue()
         self.finish_event = threading.Event()
         self.closed = threading.Event()
@@ -185,6 +222,15 @@ class Session:
                     "pitch_target": 2.0,
                     "hint": "분석이 진행 중이에요.",
                     "done": sorted(self.collector.frames.keys()),
+                    "full_done": sorted(
+                        b
+                        for b in self.collector.buckets
+                        if len(self.collector.bucket_samples.get(b, ())) >= self.collector.min_samples_complete
+                    ),
+                    "sample_counts": {
+                        str(b): len(self.collector.bucket_samples.get(b, ())) for b in self.collector.buckets
+                    },
+                    "min_samples_complete": self.collector.min_samples_complete,
                     "updated": None,
                     "count": len(self.collector.frames),
                     "total": len(self.collector.buckets),
@@ -194,11 +240,16 @@ class Session:
                     "lighting_warning": warn_dl,
                     "yaw_sign_ok": not self.collector.yaw_sign_mismatch,
                 }
-            prev_ids = {b: f.frame_id for b, f in self.collector.frames.items()}
+            prev_sigs = {
+                b: tuple(f.frame_id for f in self.collector.bucket_samples.get(b, ()))
+                for b in self.collector.buckets
+            }
             info = self.collector.step(det, mesh, rgb, active)
             b_upd = info.get("updated")
-            if b_upd is not None and self.collector.frames[b_upd].frame_id != prev_ids.get(b_upd):
-                self.jobs.put(int(b_upd))
+            if b_upd is not None:
+                cur_sig = tuple(f.frame_id for f in self.collector.bucket_samples.get(b_upd, ()))
+                if cur_sig != prev_sigs.get(b_upd):
+                    self.jobs.put(int(b_upd))
             if info["complete"]:
                 self.finish_event.set()
             return info
@@ -223,6 +274,10 @@ class Session:
                 break
         with self._lock:
             frames_snap = dict(self.collector.frames)
+            samples_snap = {
+                b: list(self.collector.bucket_samples.get(b) or ([fr] if fr is not None else []))
+                for b, fr in frames_snap.items()
+            }
             med_dl, _ = self.collector.lighting_summary()
             yaw_mismatch = bool(self.collector.yaw_sign_mismatch)
             scored_ids_snap = dict(self._scored_frame_ids)
@@ -231,12 +286,17 @@ class Session:
             underflows_snap = dict(self.underflows)
 
         for b, fr in sorted(frames_snap.items()):
-            if scored_ids_snap.get(b) != fr.frame_id:
-                sc, gm, uf = engine.score_frame(fr)
+            s_list = samples_snap[b]
+            sig = tuple(x.frame_id for x in s_list) if s_list else (fr.frame_id,)
+            if scored_ids_snap.get(b) != sig:
+                if hasattr(engine, "score_bucket_samples"):
+                    sc, gm, uf = engine.score_bucket_samples(s_list, fr)
+                else:
+                    sc, gm, uf = engine.score_frame(fr)
                 scores_snap[b] = sc
                 geoms_snap[b] = gm
                 underflows_snap[b] = bool(uf)
-                scored_ids_snap[b] = fr.frame_id
+                scored_ids_snap[b] = sig
         with self._lock:
             self.scores.update(scores_snap)
             self.geoms.update(geoms_snap)
@@ -246,6 +306,7 @@ class Session:
         def _attach_meta(dec: dict[str, Any]) -> dict[str, Any]:
             dec["sprite_sign_mult"] = engine.sprite_sign_mult
             dec["bucket_scores"] = {str(b): round(float(scores_snap[b]), 5) for b in sorted(scores_snap)}
+            dec["bucket_sample_counts"] = {str(b): len(samples_snap[b]) for b in sorted(samples_snap)}
             return dec
 
         bucket_scores = {float(frames_snap[b].yaw_deg): float(sc) for b, sc in scores_snap.items()}
@@ -336,15 +397,22 @@ class Session:
                 continue
             with self._lock:
                 fr = self.collector.frames.get(b)
-                if fr is None or self._scored_frame_ids.get(b) == fr.frame_id:
+                s_list = list(self.collector.bucket_samples.get(b) or ([fr] if fr is not None else []))
+                if fr is None:
                     continue
-            sc, gm, uf = engine.score_frame(fr)
+                sig = tuple(x.frame_id for x in s_list)
+                if self._scored_frame_ids.get(b) == sig:
+                    continue
+            if hasattr(engine, "score_bucket_samples"):
+                sc, gm, uf = engine.score_bucket_samples(s_list, fr)
+            else:
+                sc, gm, uf = engine.score_frame(fr)
             with self._lock:
-                if self._scored_frame_ids.get(b) != fr.frame_id:
+                if self._scored_frame_ids.get(b) != sig:
                     self.scores[b] = sc
                     self.geoms[b] = gm
                     self.underflows[b] = bool(uf)
-                    self._scored_frame_ids[b] = fr.frame_id
+                    self._scored_frame_ids[b] = sig
 
     def status(self) -> dict[str, Any]:
         if self.error:

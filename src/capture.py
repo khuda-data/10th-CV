@@ -27,6 +27,9 @@ PITCH_TARGET_DEG = 2.0
 PITCH_MIN_DEG = -6.0
 PITCH_MAX_DEG = 10.0
 ROLL_MAX_DEG = 8.0
+MAX_SAMPLES_PER_BUCKET = 3
+MIN_SAMPLES_COMPLETE = 2
+MIN_SAMPLE_FRAME_GAP = 2
 
 
 def create_models():
@@ -175,12 +178,17 @@ class FreeSweepCollector:
         tol_deg: float = BUCKET_TOL_DEG,
         min_symmetric_pairs: int = MIN_SYMMETRIC_PAIRS,
         lighting_threshold: float = 0.20,
+        max_samples_per_bucket: int = MAX_SAMPLES_PER_BUCKET,
+        min_samples_complete: int = MIN_SAMPLES_COMPLETE,
     ) -> None:
         self.buckets = tuple(int(b) for b in buckets)
         self.tol_deg = float(tol_deg)
         self.min_symmetric_pairs = int(min_symmetric_pairs)
         self.lighting_threshold = float(lighting_threshold)
+        self.max_samples_per_bucket = max(1, int(max_samples_per_bucket))
+        self.min_samples_complete = max(1, min(int(min_samples_complete), self.max_samples_per_bucket))
         self.frames: dict[int, CaptureFrame] = {}
+        self.bucket_samples: dict[int, list[CaptureFrame]] = {}
         self.front_lighting_samples: list[float] = []
         self.yaw_sign_mismatch = False
         self._yaw_mismatch_streak = 0
@@ -200,7 +208,7 @@ class FreeSweepCollector:
         return n_pairs >= self.min_symmetric_pairs
 
     def is_complete(self) -> bool:
-        return all(b in self.frames for b in self.buckets)
+        return all(len(self.bucket_samples.get(b, ())) >= self.min_samples_complete for b in self.buckets)
 
     def step(self, detector, mesh, rgb: np.ndarray, active: bool) -> dict:
         self.frame_id += 1
@@ -227,14 +235,43 @@ class FreeSweepCollector:
             best_b = min(self.buckets, key=lambda b: abs(yaw - float(b)))
             if abs(yaw - float(best_b)) <= self.tol_deg:
                 new_key = _frame_quality_key(yaw, best_b, float(info["sharp"]), float(info["pitch"]))
-                prev = self.frames.get(best_b)
-                if prev is None or new_key < _frame_quality_key(prev.yaw_deg, best_b, prev.sharp, prev.pitch_deg):
+                samples = self.bucket_samples.setdefault(best_b, [])
+                replace_idx: int | None = None
+                append_new = False
+                if len(samples) == 0:
+                    append_new = True
+                elif len(samples) < self.max_samples_per_bucket:
+                    if self.frame_id - samples[-1].frame_id >= MIN_SAMPLE_FRAME_GAP:
+                        append_new = True
+                    elif new_key < _frame_quality_key(
+                        samples[-1].yaw_deg, best_b, samples[-1].sharp, samples[-1].pitch_deg
+                    ):
+                        replace_idx = len(samples) - 1
+                else:
+                    worst_i = max(
+                        range(len(samples)),
+                        key=lambda i: _frame_quality_key(
+                            samples[i].yaw_deg, best_b, samples[i].sharp, samples[i].pitch_deg
+                        ),
+                    )
+                    if new_key < _frame_quality_key(
+                        samples[worst_i].yaw_deg, best_b, samples[worst_i].sharp, samples[worst_i].pitch_deg
+                    ):
+                        replace_idx = worst_i
+
+                if append_new or replace_idx is not None:
                     res = crop_face_with_meta(detector, rgb)
                     if res is not None:
                         crop_rgb, meta = res
                         lm_crop = project_landmarks_to_crop(info["pts"], meta, out_size=224)
-                        dl_val = float(dl) if dl is not None else float(self.front_lighting_samples[-1]) if self.front_lighting_samples else 0.0
-                        self.frames[best_b] = CaptureFrame(
+                        dl_val = (
+                            float(dl)
+                            if dl is not None
+                            else float(self.front_lighting_samples[-1])
+                            if self.front_lighting_samples
+                            else 0.0
+                        )
+                        cf = CaptureFrame(
                             bucket_deg=best_b,
                             yaw_deg=yaw,
                             pitch_deg=float(info["pitch"]),
@@ -245,6 +282,14 @@ class FreeSweepCollector:
                             delta_l_cheek=dl_val,
                             frame_id=self.frame_id,
                         )
+                        if append_new:
+                            samples.append(cf)
+                        else:
+                            samples[replace_idx] = cf  # type: ignore[index]
+                        self.frames[best_b] = min(
+                            samples,
+                            key=lambda f: _frame_quality_key(f.yaw_deg, best_b, f.sharp, f.pitch_deg),
+                        )
                         updated_bucket = best_b
 
         if not active and dl is not None:
@@ -252,6 +297,10 @@ class FreeSweepCollector:
             rep_warn = bool(abs(float(dl)) > self.lighting_threshold)
         else:
             rep_dl, rep_warn = self.lighting_summary()
+        sample_counts = {str(b): len(self.bucket_samples.get(b, ())) for b in self.buckets}
+        full_done = sorted(
+            b for b in self.buckets if len(self.bucket_samples.get(b, ())) >= self.min_samples_complete
+        )
         return {
             "yaw": None if info["yaw"] is None else round(float(info["yaw"]), 2),
             "pitch": None if info["pitch"] is None else round(float(info["pitch"]), 2),
@@ -262,6 +311,9 @@ class FreeSweepCollector:
             "pitch_target": PITCH_TARGET_DEG,
             "hint": info["hint"],
             "done": sorted(self.frames.keys()),
+            "full_done": full_done,
+            "sample_counts": sample_counts,
+            "min_samples_complete": self.min_samples_complete,
             "updated": updated_bucket,
             "count": len(self.frames),
             "total": len(self.buckets),

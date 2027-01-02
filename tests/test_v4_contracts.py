@@ -913,6 +913,51 @@ class XaiAndFeedbackTests(unittest.TestCase):
         k_down = _frame_quality_key(20.0, 20, 100.0, pitch_deg=-5.5)
         self.assertLess(k_center, k_down)
 
+    def test_multipair_stage1_and_multiframe_median(self):
+        from src.capture import FreeSweepCollector
+
+        # 1. Shipped manifest uses calibrated multi-pair sigma_side & side_abstain_k
+        v4_dir = Path(__file__).resolve().parents[1] / "weights" / "v4"
+        m, _ = load_bundle(v4_dir)
+        self.assertAlmostEqual(float(m["calibration"]["sigma_side"]), 0.0868, places=4)
+        self.assertAlmostEqual(float(m["calibration"]["side_abstain_k"]), 0.75, places=4)
+
+        # 2. Reproduce user_263f66_front_2 spike: ±10° favors right, ±20° tied, single -25° spikes
+        cal = dict(m["calibration"])
+        sc_spike = {-29.2: 2.84, -25.2: 2.98, -19.4: 2.97, -10.1: 2.63, -0.2: 2.40, 10.5: 2.92, 20.8: 2.88, 29.9: 2.66}
+        dec = evaluate_decision_and_xai(
+            session_id="s_mp", artifact_id="a", xai_method="pixel_occlusion_4region",
+            calibration=cal, bucket_scores=sc_spike,
+        )
+        self.assertNotEqual(dec["better_side"], "left")
+
+        # 3. When better_side is right/left, optimal_yaw_deg always lies on the winning half
+        sc_right = {-30.0: 0.1, -20.0: 0.90, -10.0: 0.1, 0.0: 0.1, 10.0: 0.85, 20.0: 0.88, 30.0: 0.85}
+        dec_r = evaluate_decision_and_xai(
+            session_id="s_rh", artifact_id="a", xai_method="pixel_occlusion_4region",
+            calibration=cal, bucket_scores=sc_right,
+        )
+        self.assertEqual(dec_r["better_side"], "right")
+        self.assertGreaterEqual(float(dec_r["optimal_yaw_deg"]), 0.0)
+
+        # 4. FreeSweepCollector collects up to 3 temporally spaced samples & requires >= 2 per bucket
+        dummy_img = np.zeros((224, 224, 3), dtype=np.uint8)
+        dummy_lm = _symmetric_landmarks(224.0)
+        col = FreeSweepCollector(buckets=(-10, 0, 10), min_symmetric_pairs=1)
+        fake_infos = [
+            {"ok": True, "yaw": 0.5, "pitch": 2.0, "roll": 0.0, "pitch_ok": True, "roll_ok": True,
+             "sharp": 100.0, "pts": dummy_lm, "delta_l_cheek": 0.01, "lighting_warning": False,
+             "yaw_sign_ok": True, "hint": "ok"},
+        ]
+        meta = (0, 0, 224, (0, 0, 0, 0))
+        with mock.patch("src.capture.inspect_frame", side_effect=lambda *a, **k: fake_infos[0]), \
+             mock.patch("src.capture.crop_face_with_meta", return_value=(dummy_img, meta)):
+            for _ in range(8):
+                r = col.step(None, None, dummy_img, active=True)
+            self.assertEqual(len(col.bucket_samples[0]), 3)
+            self.assertFalse(r["complete"])
+            self.assertEqual(r["full_done"], [0])
+
 
 if __name__ == "__main__":
     unittest.main()

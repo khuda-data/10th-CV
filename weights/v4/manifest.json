@@ -51,7 +51,7 @@
     "algorithm": "loo_4slot"
   },
   "calibration": {
-    "sigma_side": 0.1315,
+    "sigma_side": 0.0868,
     "sigma_angle": 0.16251,
     "sigma_phi": {
       "eyes_brows": 0.04,
@@ -59,7 +59,7 @@
       "jaw_lower": 0.045,
       "skin_global": 0.04
     },
-    "side_abstain_k": 0.5,
+    "side_abstain_k": 0.75,
     "angle_band_k": 0.75,
     "xai_abstain_k": 1.0,
     "lighting_warn_threshold": 0.2,
